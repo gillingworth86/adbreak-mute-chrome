@@ -36,7 +36,7 @@ $("save").addEventListener("click",async()=>{
   }catch(e){notice(e.message);}
 });
 (async()=>{try{
-  draft=(await request("GET_DRAFT")).draft;image=new Image();image.src=draft.dataUrl;await image.decode();
+  draft=(await request("GET_DRAFT")).draft;$("name").value=draft.profileName||"Profile 1";document.querySelector("h1").textContent=draft.profileId?"Recalibrate profile":"Create profile";image=new Image();image.src=draft.dataUrl;await image.decode();
   const scale=Math.min(1,1600/image.naturalWidth);canvas.width=Math.round(image.naturalWidth*scale);canvas.height=Math.round(image.naturalHeight*scale);
   const thumbnail=document.createElement("canvas");thumbnail.width=192;thumbnail.height=108;const thumbCtx=thumbnail.getContext("2d",{willReadFrequently:true});thumbCtx.drawImage(image,0,0,192,108);
   autoBounds=C.resolveAutoBounds(draft.geometry,image.naturalWidth/image.naturalHeight,{data:thumbCtx.getImageData(0,0,192,108).data,width:192,height:108})?.bounds;

@@ -75,7 +75,7 @@ async function fixture(){
   action:{setBadgeText:async()=>{},setBadgeBackgroundColor:async()=>{},setTitle:async()=>{}},
   commands:{onCommand:event()}
  };
- const ctx=vm.createContext({chrome,URL,crypto:{randomUUID:()=>"token"},console,structuredClone});
+ let uuid=0;const ctx=vm.createContext({chrome,URL,crypto:{randomUUID:()=>uuid++===0?"token":"token-"+uuid},console,structuredClone});
  ctx.importScripts=(...names)=>{for(const n of names)vm.runInContext(read(n),ctx);};
  vm.runInContext(read("background.js"),ctx);
  const run=s=>vm.runInContext(s,ctx);
@@ -322,4 +322,57 @@ test("optimized colour scoring is exact for all hue sectors and translations",()
    assert.equal(fast(data),score);
    assert.equal(fast(data,.8)>=.8,score>=.8);
  }
+});
+
+test("legacy profile migration persists calibration and separates settings",async()=>{
+ const f=await fixture();
+ await f.chrome.storage.local.set({adbreakConfigV3:{profile,settings:{...C.DEFAULT_SETTINGS,adVolume:42,fadeOut:500,threshold:.81,absentSamples:5}}});
+ f.chrome.runtime.onInstalled.listener();await f.run("queue");
+ const persisted=(await f.chrome.storage.local.get("adbreakConfigV3")).adbreakConfigV3;
+ assert.equal(persisted.version,4);assert.equal(persisted.profiles[0].id,"legacy");
+ assert.deepEqual(persisted.profiles[0].profile,profile);assert.equal(persisted.profiles[0].detection.threshold,.81);assert.equal(persisted.audio.adVolume,42);
+ const state=await f.send("STATE");
+ assert.equal(state.profile.name,"Test");assert.equal(state.activeProfileId,"legacy");assert.equal(state.settings.absentSamples,5);
+ assert.equal(state.profile.template,undefined);assert.equal(state.profiles[0].anchorHue,null);
+});
+test("create, select, rename, recalibrate and delete preserve scoped settings",async()=>{
+ const f=await fixture();
+ assert.equal((await f.send("SAVE_AUDIO","popup.html",{settings:{adVolume:36,fadeOut:400,fadeIn:700}})).ok,true);
+ assert.equal((await f.send("SAVE_DETECTION","popup.html",{profileId:"legacy",settings:{threshold:.8,absentSamples:6,presentSamples:4}})).ok,true);
+ assert.equal((await f.send("CALIBRATE","popup.html",{newProfile:true})).ok,true);
+ let draft=(await f.send("GET_DRAFT","options.html",{},8)).draft;
+ assert.equal(draft.profileId,null);assert.equal(draft.profileName,"Profile 1");
+ assert.equal((await f.send("SAVE_PROFILE","options.html",{profile:{...profile,name:"Second"}},8)).ok,true);
+ let s=await f.send("STATE"),second=s.activeProfileId;
+ assert.notEqual(second,"legacy");assert.equal(s.profiles.length,2);assert.equal(s.settings.threshold,C.DEFAULT_SETTINGS.threshold);assert.equal(s.settings.adVolume,36);
+ assert.equal((await f.send("RENAME_PROFILE","popup.html",{profileId:second,name:" test "})).ok,false);
+ assert.equal((await f.send("RENAME_PROFILE","popup.html",{profileId:second,name:"Cricket"})).ok,true);
+ assert.equal((await f.send("TOGGLE")).ok,true);
+ assert.equal(f.session.adbreakRunV3.profileId,second);
+ assert.equal((await f.send("SELECT_PROFILE","popup.html",{profileId:"legacy"})).ok,true);
+ assert.equal(f.session.adbreakRunV3,undefined);
+ s=await f.send("STATE");assert.equal(s.settings.threshold,.8);assert.equal(s.settings.presentSamples,4);assert.equal(s.settings.adVolume,36);
+ assert.equal((await f.send("SAVE_DETECTION","popup.html",{profileId:second,settings:{threshold:.3}})).ok,false);
+ assert.equal((await f.send("CALIBRATE")).ok,true);
+ draft=(await f.send("GET_DRAFT","options.html",{},8)).draft;assert.equal(draft.profileId,"legacy");assert.equal(draft.profileName,"Test");
+ assert.equal((await f.send("SAVE_PROFILE","options.html",{profile:{...profile,name:"Original",roi:rect(.7,.1,.1,.1)}},8)).ok,true);
+ s=await f.send("STATE");assert.equal(s.activeProfileId,"legacy");assert.equal(s.profile.name,"Original");assert.equal(s.settings.threshold,.8);assert.equal(s.profiles.length,2);
+ assert.equal((await f.send("TOGGLE")).ok,true);
+ const started=f.calls.filter(c=>c.type==="START").at(-1);
+ assert.equal(started.profile.roi.x,.7);assert.equal(started.settings.threshold,.8);
+ assert.equal((await f.send("SAVE_AUDIO","popup.html",{settings:{adVolume:22,fadeIn:500,fadeOut:300}})).ok,true);
+ const live=f.calls.filter(c=>c.type==="SETTINGS").at(-1);assert.equal(live.settings.adVolume,22);assert.equal(live.settings.threshold,.8);
+ assert.equal((await f.send("DELETE_PROFILE","popup.html",{profileId:"legacy"})).ok,true);
+ assert.equal(f.session.adbreakRunV3,undefined);
+ s=await f.send("STATE");assert.equal(s.activeProfileId,second);assert.equal(s.profile.name,"Cricket");assert.equal(s.settings.threshold,C.DEFAULT_SETTINGS.threshold);assert.equal(s.settings.adVolume,22);
+ assert.equal((await f.send("DELETE_PROFILE","popup.html",{profileId:second})).ok,true);
+ s=await f.send("STATE");assert.equal(s.activeProfileId,null);assert.equal(s.profile,null);assert.equal(s.profiles.length,0);assert.equal(s.settings.adVolume,22);
+ assert.equal((await f.send("TOGGLE")).ok,false);
+});
+test("deleted calibration cannot be resurrected by a stale editor",async()=>{
+ const f=await fixture();await f.send("CALIBRATE");await f.send("DELETE_PROFILE","popup.html",{profileId:"legacy"});
+ assert.equal((await f.send("SAVE_PROFILE","options.html",{profile},8)).ok,false);
+ assert.equal((await f.send("STATE")).profiles.length,0);
+ assert.equal(await f.send("DELETE_PROFILE","options.html",{profileId:"legacy"},8),null);
+ assert.equal(await f.send("SAVE_PROFILE","popup.html",{profile}),null);
 });

@@ -1,12 +1,17 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><title>Adbreak Mute</title><link rel="stylesheet" href="popup.css"></head><body>
 <header><h1>Adbreak Mute</h1><span id="session" class="badge">Stopped</span></header>
+<section class="profiles"><label for="profileSelect">Active logo profile</label><select id="profileSelect" disabled><option>No profiles</option></select>
 <p id="profile">No logo calibrated</p>
-<div class="actions"><button id="calibrate">Calibrate logo</button><button id="toggle" class="primary">Start monitoring</button></div>
+<div class="grid"><button id="new" disabled>New profile</button><button id="calibrate" disabled>Recalibrate</button><button id="rename" disabled>Rename</button><button id="delete" disabled>Delete</button></div>
+<form id="renameForm" hidden><label>Profile name<input id="newName" type="text" maxlength="80" required></label><div class="grid"><button type="submit">Save name</button><button type="button" id="cancelRename">Cancel</button></div></form>
+<div id="deleteConfirm" hidden><p id="deleteMessage"></p><div class="grid"><button id="confirmDelete" class="danger">Delete profile</button><button id="cancelDelete">Cancel</button></div></div>
+</section>
+<button id="toggle" class="primary full" disabled>Start monitoring</button>
 <div id="status" role="status">Ready.</div>
-<section id="runtime" hidden><div class="runtime"><span>Logo match <strong id="score">—</strong></span><span>Audio <strong id="gain">100%</strong></span></div><button id="override">Manual override</button><button id="stop">Stop monitoring</button></section>
-<form id="settings"><h2>Ad audio</h2><label for="adVolume">Volume during ads <output id="volumeValue">0%</output></label><input id="adVolume" type="range" min="0" max="100" step="1">
-<div class="grid"><label>Fade out (ms)<input type="number" id="fadeOut" min="0" max="3000" step="50"></label><label>Fade in (ms)<input type="number" id="fadeIn" min="0" max="3000" step="50"></label></div>
-<details><summary>Detection settings</summary><label>Logo match threshold<input type="number" id="threshold" min="0.3" max="0.95" step="0.01"></label><div class="grid"><label>Absent frames<input id="absentSamples" type="number" min="1" max="15"></label><label>Present frames<input id="presentSamples" type="number" min="1" max="15"></label></div></details>
-<button type="submit">Save settings</button></form>
-<footer>Fullscreen: Alt+Shift+C to calibrate · Alt+Shift+M to toggle · Alt+Shift+U to override. Shortcuts can be changed in Chrome.</footer>
+<section id="runtime" hidden><div class="runtime"><span>Logo match <strong id="score">—</strong></span><span>Audio <strong id="gain">100%</strong></span></div><button id="override">Manual override</button></section>
+<form id="audioSettings"><h2>Ad audio <small>All profiles</small></h2><label for="adVolume">Volume during ads <output id="volumeValue">0%</output></label><input id="adVolume" type="range" min="0" max="100" step="1">
+<div class="grid"><label>Fade out (ms)<input type="number" id="fadeOut" min="0" max="3000" step="50" required></label><label>Fade in (ms)<input type="number" id="fadeIn" min="0" max="3000" step="50" required></label></div>
+<button type="submit" disabled>Save audio settings</button></form>
+<form id="detectionSettings" hidden><details><summary>Detection settings <small id="detectionName"></small></summary><label>Logo match threshold<input type="number" id="threshold" min="0.3" max="0.95" step="0.01" required></label><div class="grid"><label>Absent frames<input id="absentSamples" type="number" min="1" max="15" required></label><label>Present frames<input id="presentSamples" type="number" min="1" max="15" required></label></div><button type="submit">Save detection settings</button></details></form>
+<footer>Fullscreen: Alt+Shift+C to recalibrate (or create first profile) · Alt+Shift+M to toggle · Alt+Shift+U to override.</footer>
 <script src="core.js"></script><script src="popup.js"></script></body></html>
