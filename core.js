@@ -142,28 +142,102 @@
     for(let y=0;y<HEIGHT;y++)for(let x=0;x<WIDTH;x++){const i=y*WIDTH+x;edges.push(x===0||x===WIDTH-1||y===0||y===HEIGHT-1?0:Math.hypot(gray[i+1]-gray[i-1],gray[i+WIDTH]-gray[i-WIDTH]));}
     return {gray,edges,mean:mean/gray.length,max,bright:bright/gray.length};
   }
+  // Saturated colour survives a loss of luminance contrast (e.g. white text
+  // against clouds). Learn a distinctive, spatially constrained colour mask
+  // from the calibration image; never interpret the presence of "red" alone
+  // as evidence of a logo.
+  const HUE_BINS=24,MIN_ANCHOR=24,MAX_ANCHOR=Math.floor(WIDTH*HEIGHT*.65);
+  function colorHue(r,g,b,relaxed=false){
+    const max=Math.max(r,g,b),min=Math.min(r,g,b),chroma=max-min;
+    if(max<70||chroma<(relaxed?44:54)||chroma/max<(relaxed?.42:.50))return -1;
+    let h=max===r?(g-b)/chroma:max===g?2+(b-r)/chroma:4+(r-g)/chroma;
+    h/=6;return h<0?h+1:h;
+  }
+  function hueDistance(a,b){const d=Math.abs(a-b);return Math.min(d,1-d);}
+  function hueName(h){
+    if(!Number.isFinite(h))return "";
+    if(h<.045||h>=.94)return "red";
+    if(h<.105)return "orange";if(h<.20)return "yellow";if(h<.45)return "green";if(h<.55)return "cyan";if(h<.72)return "blue";if(h<.83)return "purple";return "magenta";
+  }
+  function createColorAnchor(image){
+    const hues=new Float64Array(WIDTH*HEIGHT),weights=new Float64Array(HUE_BINS);hues.fill(-1);
+    for(let i=0,j=0;i<hues.length;i++,j+=4){
+      const r=image[j],g=image[j+1],b=image[j+2],h=colorHue(r,g,b);
+      if(h<0)continue;
+      hues[i]=h;const chroma=Math.max(r,g,b)-Math.min(r,g,b);
+      weights[Math.floor(h*HUE_BINS)%HUE_BINS]+=chroma*chroma;
+    }
+    // Evaluate candidates by chroma and mask area, excluding solid colour
+    // fields likely to be background rather than a distinctive logo mark.
+    let best=null,bestWeight=0;
+    for(let bin=0;bin<HUE_BINS;bin++){
+      if(weights[bin]===0)continue;
+      const center=(bin+.5)/HUE_BINS,indices=[];
+      let strength=0;
+      for(let i=0;i<hues.length;i++){
+        if(hues[i]<0||hueDistance(hues[i],center)>.055)continue;
+        indices.push(i);const j=i*4,c=Math.max(image[j],image[j+1],image[j+2])-Math.min(image[j],image[j+1],image[j+2]);strength+=c*c;
+      }
+      if(indices.length<MIN_ANCHOR||indices.length>MAX_ANCHOR)continue;
+      // Prefer strong saturation over diffuse colour covering the crop.
+      strength*=1-indices.length/(WIDTH*HEIGHT);
+      if(strength>bestWeight){bestWeight=strength;best={hue:center,indices};}
+    }
+    return best;
+  }
+  function validAnchor(a){
+    return !!a&&Number.isFinite(a.hue)&&a.hue>=0&&a.hue<1&&Array.isArray(a.indices)&&
+      a.indices.length>=MIN_ANCHOR&&a.indices.length<=MAX_ANCHOR&&
+      a.indices.every((n,i)=>Number.isInteger(n)&&n>=0&&n<WIDTH*HEIGHT&&(i===0||n>a.indices[i-1]));
+  }
+  function createColorMatcher(anchor){
+    if(!validAnchor(anchor))return null;
+    const indices=Uint16Array.from(anchor.indices),mask=new Uint8Array(WIDTH*HEIGHT);
+    // Tiny translation tolerance allows normal resampling jitter, while
+    // comparing shape and penalizing matching colours outside the logo.
+    return image=>{
+      let count=0;
+      for(let i=0,j=0;i<mask.length;i++,j+=4){
+        const h=colorHue(image[j],image[j+1],image[j+2],true);
+        const hit=h>=0&&hueDistance(h,anchor.hue)<=.07?1:0;
+        mask[i]=hit;count+=hit;
+      }
+      if(!count||count>indices.length*2.5)return 0;
+      let best=0;
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+        let overlap=0;
+        for(const i of indices){
+          const x=i%WIDTH+dx,y=Math.floor(i/WIDTH)+dy;
+          if(x>=0&&x<WIDTH&&y>=0&&y<HEIGHT)overlap+=mask[y*WIDTH+x];
+        }
+        if(overlap>best)best=overlap;
+      }
+      return 2*best/(indices.length+count);
+    };
+  }
   function template(image) {
     const p=pixels(image);
     if(p.max<.10||p.edges.reduce((a,b)=>a+b,0)<3)throw Error("Logo region is blank or has too little visual detail.");
-    const scale=Math.max(...p.edges);
-    return {edges:p.edges.map(e=>Math.round(255*e/scale)),bright:p.bright};
+    const scale=Math.max(...p.edges),anchor=createColorAnchor(image);
+    return {edges:p.edges.map(e=>Math.round(255*e/scale)),bright:p.bright,...(anchor?{anchor}:{})};
   }
-  function validTemplate(t) {return t&&Array.isArray(t.edges)&&t.edges.length===WIDTH*HEIGHT&&t.edges.every(n=>Number.isInteger(n)&&n>=0&&n<=255)&&Number.isFinite(t.bright)&&t.bright>=0&&t.bright<=1;}
+  function validTemplate(t) {return t&&Array.isArray(t.edges)&&t.edges.length===WIDTH*HEIGHT&&t.edges.every(n=>Number.isInteger(n)&&n>=0&&n<=255)&&Number.isFinite(t.bright)&&t.bright>=0&&t.bright<=1&&(t.anchor===undefined||validAnchor(t.anchor));}
   // Validate the reference once and use reusable, contiguous scratch space.
   // Cosine similarity is invariant to scaling, so the old per-frame edge
   // array and normalization pass are unnecessary.
   function createMatcher(reference) {
     if(!validTemplate(reference))return ()=>null;
-    const ref=Uint8Array.from(reference.edges),gray=new Float64Array(WIDTH*HEIGHT);
+    const ref=Uint8Array.from(reference.edges),gray=new Float64Array(WIDTH*HEIGHT),colorMatch=createColorMatcher(reference.anchor);
     let referenceEnergy=0;
     for(let i=0;i<ref.length;i++)referenceEnergy+=ref[i]*ref[i];
-    return function match(image) {
+    function match(image,threshold=.66) {
       if(!image||image.length!==gray.length*4)throw Error("Invalid image samples.");
       let maxLuma=0;
       for(let i=0,j=0;i<gray.length;i++,j+=4){
         const l=(.299*image[j]+.587*image[j+1]+.114*image[j+2])/255;
         gray[i]=l;if(l>maxLuma)maxLuma=l;
       }
+      match.edgeScore=null;match.colorScore=null;match.usedColor=false;
       if(maxLuma<.10)return null;
       let dot=0,energy=0,maxSquared=0;
       for(let y=1;y<HEIGHT-1;y++){
@@ -176,9 +250,17 @@
           dot+=ref[i]*Math.sqrt(squared);
         }
       }
-      if(maxSquared<.025*.025)return 0;
-      return referenceEnergy&&energy?clamp(dot/Math.sqrt(referenceEnergy*energy),0,1):0;
-    };
+      const edge=maxSquared<.025*.025?0:referenceEnergy&&energy?clamp(dot/Math.sqrt(referenceEnergy*energy),0,1):0;
+      match.edgeScore=edge;
+      // Keep the fast path unchanged. Only attempt the colour-and-shape
+      // fallback when the grayscale matcher would report an absent logo.
+      if(colorMatch&&edge<threshold){
+        const color=colorMatch(image);match.colorScore=color;
+        if(color>=Math.max(.80,threshold)){match.usedColor=true;return Math.max(edge,color);}
+      }
+      return edge;
+    }
+    return match;
   }
   function score(image,reference){return createMatcher(reference)(image);}
   function validateProfile(p) {
@@ -194,6 +276,6 @@
     return next;
   }
   function targetGain(decision,config,override){return !override&&decision.ad?config.adVolume/100:1;}
-  root.AdbreakCore={WIDTH,HEIGHT,DEFAULT_SETTINGS,settings,validRect,relativeRect,mapRect,containRect,resolveAutoBounds,frameBounds,template,score,createMatcher,validateProfile,newDecision,decide,targetGain};
+  root.AdbreakCore={WIDTH,HEIGHT,DEFAULT_SETTINGS,settings,validRect,relativeRect,mapRect,containRect,resolveAutoBounds,frameBounds,template,score,createMatcher,hueName,validateProfile,newDecision,decide,targetGain};
   if(typeof module!=="undefined")module.exports=root.AdbreakCore;
 })(globalThis);

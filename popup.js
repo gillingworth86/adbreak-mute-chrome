@@ -5,7 +5,7 @@ let initialized=false,busy=false;
 async function request(type,extra={}){const r=await chrome.runtime.sendMessage({target:"background",type,...extra});if(!r?.ok)throw Error(r?.error||"Request failed.");return r;}
 function render(r){
   if(!initialized){for(const k of keys)$(k).value=r.settings[k];$("volumeValue").textContent=r.settings.adVolume+"%";initialized=true;}
-  $("profile").textContent=r.profile?"Logo: "+r.profile.name+" ("+r.profile.mode+")":"No logo calibrated";
+  $("profile").textContent=r.profile?"Logo: "+r.profile.name+" ("+r.profile.mode+")"+(r.profile.template.anchor?" · "+AdbreakCore.hueName(r.profile.template.anchor.hue)+" colour anchor":" · grayscale only"):"No logo calibrated";
   $("toggle").textContent=r.monitoring?"Stop monitoring":"Start monitoring";
   $("toggle").disabled=!r.profile;
   $("session").textContent=r.monitoring?"Monitoring":"Stopped";$("runtime").hidden=!r.monitoring;

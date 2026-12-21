@@ -32,7 +32,7 @@ function updateGain(s,target,instant=false){
   if(duration===0)p.setValueAtTime(target,now);else p.linearRampToValueAtTime(target,now+duration);
   s.target=target;
 }
-function resetDecision(s,status){const changed=s.status!==status||s.target!==1;s.decision=C.newDecision();s.score=null;s.status=status;if(changed)updateGain(s,1,true);}
+function resetDecision(s,status){const changed=s.status!==status||s.target!==1;s.decision=C.newDecision();s.score=null;s.colorScore=null;s.edgeScore=null;s.status=status;if(changed)updateGain(s,1,true);}
 async function stop(expectedToken){
   const s=session;
   if(!s||expectedToken&&s.token!==expectedToken)return;
@@ -134,9 +134,10 @@ function tick(s){
     // Keep the blank/protected-frame guard and existing match threshold.
     const frame=sampleFrame(s.bounds,s.roi);
     if(frame.blank){resetDecision(s,"Video is blank or protected; normal volume.");return;}
-    const match=s.matcher(frame.logo)??0;
+    const match=s.matcher(frame.logo,s.settings.threshold)??0;
+    s.edgeScore=s.matcher.edgeScore;s.colorScore=s.matcher.colorScore;
     s.score=match;s.decision=C.decide(s.decision,match,s.settings);
-    s.status=s.override?"Manual override: normal volume.":s.decision.ad?"Ad break detected.":"Coverage detected.";
+    s.status=s.override?"Manual override: normal volume.":s.decision.ad?"Ad break detected.":s.matcher.usedColor?"Coverage detected (colour anchor).":"Coverage detected.";
     updateGain(s,C.targetGain(s.decision,s.settings,s.override));
   }catch(error){if(session===s)resetDecision(s,"Capture interrupted: normal volume.");}
   finally{if(session===s)s.timer=setTimeout(()=>tick(s),Math.max(0,SAMPLE_INTERVAL_MS-(Date.now()-began)));}
@@ -148,7 +149,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     if(message.type==="STOP"){await stop(message.token);return {};}
     const s=session;if(!s||s.token!==message.token)throw Error("No matching media session.");
     switch(message.type){
-      case "STATE":return {state:{status:s.status,score:s.score,ad:s.decision.ad,volume:Math.round(s.target*100),layoutInfo:s.layoutInfo||null}};
+      case "STATE":return {state:{status:s.status,score:s.score,edgeScore:s.edgeScore??null,colorScore:s.colorScore??null,ad:s.decision.ad,volume:Math.round(s.target*100),layoutInfo:s.layoutInfo||null}};
       case "OVERRIDE":s.override=message.override===true;updateGain(s,C.targetGain(s.decision,s.settings,s.override));return {};
       case "SETTINGS":s.settings=C.settings(message.settings);updateGain(s,C.targetGain(s.decision,s.settings,s.override));return {};
       default:throw Error("Unknown media request.");

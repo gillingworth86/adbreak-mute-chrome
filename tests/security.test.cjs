@@ -226,3 +226,49 @@ test("fast sample loop amortizes geometry work and ignores duplicate frames",asy
  assert.equal(vm.runInContext("session.target",ctx),1);
  await vm.runInContext("stop('token')",ctx);
 });
+
+function broadcastFrame(scene,shift=0) {
+  const data=new Uint8ClampedArray(C.WIDTH*C.HEIGHT*4);
+  for(let y=0;y<C.HEIGHT;y++)for(let x=0;x<C.WIDTH;x++){
+    const whiteLogo=x>=4&&x<37&&y>=5&&y<27&&((x%7<3)||y%10<2);
+    const xx=x-shift;
+    const redMark=(xx>=40&&xx<59&&y>=5&&y<10)||(xx>=44&&xx<59&&y>=10&&y<27&&Math.abs(xx-(58-(y-10)*.7))<3);
+    let rgb=scene==="cloud"?[246,246,246]:[55,74,62];
+    if((scene==="reference"||scene==="cloud")&&whiteLogo)rgb=[246,246,246];
+    if((scene==="reference"||scene==="cloud")&&redMark)rgb=[226,20,38];
+    if(scene==="red-field")rgb=[226,20,38];
+    if(scene==="wrong-mark"&&x>=9&&x<24&&y>=9&&y<23)rgb=[226,20,38];
+    const i=(y*C.WIDTH+x)*4;data[i]=rgb[0];data[i+1]=rgb[1];data[i+2]=rgb[2];data[i+3]=255;
+  }
+  return data;
+}
+test("colour anchor survives loss of white logo against cloud",()=>{
+ const ref=C.template(broadcastFrame("reference"));
+ assert.ok(ref.anchor);assert.equal(C.hueName(ref.anchor.hue),"red");
+ const legacy={edges:ref.edges,bright:ref.bright};
+ const cloud=broadcastFrame("cloud");
+ assert.ok(C.score(cloud,legacy)<.66,"grayscale-only score must fail the cloud case");
+ const matcher=C.createMatcher(ref);
+ assert.ok(matcher(cloud,.66)>.9);
+ assert.equal(matcher.usedColor,true);
+ assert.ok(matcher.edgeScore<.66&&matcher.colorScore>.9);
+ assert.ok(matcher(broadcastFrame("cloud",1),.66)>.85);
+});
+test("colour alone is insufficient: reject red fields, wrong shapes and absent anchor",()=>{
+ const ref=C.template(broadcastFrame("reference")),matcher=C.createMatcher(ref);
+ for(const scene of ["red-field","wrong-mark","no-logo"]){
+   const score=matcher(broadcastFrame(scene),.66);
+   assert.ok(score<.66,scene+" must not pass");
+   assert.equal(matcher.usedColor,false);
+ }
+});
+test("old grayscale templates remain valid and normal match skips colour work",()=>{
+ assert.equal(C.template(image("logo")).anchor,undefined);
+ assert.equal(C.validateProfile(profile),true);
+ const ref=C.template(broadcastFrame("reference")),match=C.createMatcher(ref);
+ assert.ok(match(broadcastFrame("reference"),.66)>.99);
+ assert.equal(match.colorScore,null);
+ assert.equal(match.usedColor,false);
+ const invalid={...ref,anchor:{hue:0,indices:[1,1,2]}};
+ assert.equal(C.validateProfile({...profile,template:invalid}),false);
+});
