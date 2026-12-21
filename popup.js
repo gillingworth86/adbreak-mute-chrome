@@ -12,7 +12,7 @@ function render(r){
   $("score").textContent=Number.isFinite(r.telemetry?.score)?Math.round(r.telemetry.score*100)+"%":"—";
   $("gain").textContent=(r.telemetry?.volume??100)+"%";
   $("override").textContent=r.override?"Resume automatic audio":"Manual override";
-  if(r.telemetry?.status)$("status").textContent=r.telemetry.status;
+  if(r.telemetry?.status)$("status").textContent=r.telemetry.status+(r.telemetry.layoutInfo&&!r.telemetry.status.includes("Viewport")?" "+r.telemetry.layoutInfo:"");
 }
 async function fetchState(){if(busy)return;try{render(await request("STATE"));}catch(e){$("status").textContent=e.message;}}
 async function action(type,extra={}){if(busy)return;busy=true;try{const r=await request(type,extra);if(r.status)$("status").textContent=r.status;render(await request("STATE"));}catch(e){$("status").textContent=e.message;}finally{busy=false;}}

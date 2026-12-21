@@ -25,12 +25,12 @@ function readVideoGeometry() {
       if(x < -2 || y < -2 || x+w>W+2 || y+h>H+2)continue;
       x=Math.max(0,x);y=Math.max(0,y);w=Math.min(w,W-x);h=Math.min(h,H-y);
       const area=w*h;
-      if(!best||area>best.area)best={area,bounds:{x:x/W,y:y/H,w:w/W,h:h/H}};
+      if(!best||area>best.area)best={area,videoAspect:aspect,bounds:{x:x/W,y:y/H,w:w/W,h:h/H}};
     }
     for(const iframe of doc.querySelectorAll("iframe")) {
       try {const sub=iframe.contentDocument;if(!sub)continue;const r=iframe.getBoundingClientRect();visit(sub,ox+r.left+iframe.clientLeft,oy+r.top+iframe.clientTop,depth+1);}catch{}
     }
   }
   visit(document);
-  return {bounds:best?.bounds||null,aspect:W/H,fullscreen:Boolean(document.fullscreenElement)||Math.abs(window.innerHeight-screen.height)<3};
+  return {bounds:best?.bounds||null,videoAspect:best?.videoAspect||null,width:W,height:H,aspect:W/H,fullscreen:Boolean(document.fullscreenElement)||Math.abs(window.innerHeight-screen.height)<3};
 }

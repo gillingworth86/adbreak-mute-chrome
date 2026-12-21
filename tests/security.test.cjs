@@ -129,3 +129,44 @@ test("offscreen media lifecycle, real gain commands and fail-open behavior",asyn
  assert.equal(video.srcObject,null);
  assert.ok(writes.includes("stop-audio")&&writes.includes("stop-video")&&writes.includes("close-audio"));
 });
+
+function layoutSample(rects,width=192,height=108){
+ const data=new Uint8ClampedArray(width*height*4);
+ for(let y=0;y<height;y++)for(let x=0;x<width;x++){
+  const v=rects.some(r=>x/width>=r.x&&x/width<r.x+r.w&&y/height>=r.y&&y/height<r.y+r.h)?145:0;
+  const i=(y*width+x)*4;data[i]=data[i+1]=data[i+2]=v;data[i+3]=255;
+ }
+ return {data,width,height};
+}
+test("full-width player with centred 16:9 broadcast maps to the actual picture",()=>{
+ const aspect=2048/937,player=rect(0,0,1,674/937);
+ const picture=C.containRect(player,16/9,aspect),sample=layoutSample([picture,rect(0,.74,1,.26)]);
+ const result=C.resolveAutoBounds({bounds:player,aspect,videoAspect:16/9},aspect,sample,16/9);
+ assert.ok(Math.abs(result.bounds.x-420/2048)<.01);
+ assert.ok(Math.abs(result.bounds.w-1198/2048)<.01);
+ const mapped=C.mapRect(rect(.85,.05,.1,.08),result.bounds);
+ assert.ok(mapped.x<.78&&mapped.x>.68);
+ // Dark frames retain the previously confirmed picture while video geometry is unchanged.
+ const dark=C.resolveAutoBounds({bounds:player,aspect,videoAspect:16/9},aspect,layoutSample([]),16/9,result);
+ assert.deepEqual(dark.bounds,result.bounds);
+});
+test("capture frame with a different aspect and black padding remaps viewport",()=>{
+ const cssAspect=2048/937,frameAspect=16/9;
+ const viewport=C.containRect(rect(0,0,1,1),cssAspect,frameAspect);
+ const player=rect(0,0,1,674/937);
+ const picture=C.containRect(player,16/9,cssAspect);
+ const framePicture=C.mapRect(picture,viewport);
+ const sample=layoutSample([framePicture,C.mapRect(rect(0,.74,1,.26),viewport)]);
+ const r=C.resolveAutoBounds({bounds:player,aspect:cssAspect,videoAspect:16/9},frameAspect,sample,16/9);
+ assert.ok(Math.abs(r.viewport.y-viewport.y)<.002);
+ assert.ok(Math.abs(r.bounds.x-framePicture.x)<.002);
+ assert.ok(Math.abs(r.bounds.y-framePicture.y)<.002);
+});
+test("inaccessible player can infer symmetrical pillarbox bounds from pixels",()=>{
+ const aspect=2048/937,picture=C.containRect(rect(0,0,1,674/937),16/9,aspect);
+ const r=C.resolveAutoBounds({bounds:null,aspect},aspect,layoutSample([picture,rect(0,.74,1,.26)]),16/9);
+ assert.ok(r);
+ assert.ok(Math.abs(r.bounds.x-picture.x)<.015);
+ assert.ok(Math.abs(r.bounds.h-picture.h)<.02);
+ assert.equal(C.resolveAutoBounds({bounds:null,aspect},aspect,layoutSample([rect(0,0,1,1)]),16/9),null);
+});

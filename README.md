@@ -18,7 +18,7 @@ Shortcuts can be customized through `chrome://extensions/shortcuts`. Chrome may 
 
 ## How it works
 
-- Automatic geometry reads the selected page's visible video element and accounts for common letterboxing. Logo coordinates are relative to the detected video, so they can be remapped between windowed and fullscreen playback. Manual boundaries are a fallback for inaccessible/cross-origin players; use the same layout and aspect ratio, or recalibrate after changing layout. A layout mismatch or blank frame restores normal volume.
+- Automatic geometry reads the selected page's visible video element and checks captured pixels for letterboxing and pillarboxing, including a centered picture inside a full-width player. The viewport is mapped into tab capture even when their aspect ratios differ. Logo coordinates are relative to the detected video, so they can be remapped between windowed and fullscreen playback. Manual boundaries are a fallback for inaccessible/cross-origin players; use the same layout and aspect ratio, or recalibrate after changing layout. A layout mismatch or blank frame restores normal volume.
 - Chrome's tabCapture API captures only the selected tab's live audio/video. The extension routes that audio through an adjustable Web Audio gain to the local default audio output. It does not adjust the system mixer or other tabs. A Chrome capture indicator may appear. Stopping releases all media tracks and restores normal browser playback. Manual native tab muting stops the session.
 - The edge-template detector is sampled about every 700ms with configurable consecutive matches/nonmatches. It is heuristic, not a guarantee of ad detection. Tune the threshold if the broadcaster logo is translucent or the stream changes overlays.
 - The current release stores one named calibration; recalibrate to replace it.
@@ -37,4 +37,4 @@ Run `node --test tests/security.test.cjs` using Node.js 20+; the tests cover geo
 
 ## License
 
-Apache-2.0. The hardened 0.3.0 fork substantially modifies the upstream implementation while retaining its license.
+Apache-2.0. The hardened 0.3.1 fork substantially modifies the upstream implementation while retaining its license.

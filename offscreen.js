@@ -1,7 +1,9 @@
 // Modified fork: tab-specific video matching and local audio gain, never recording media.
 const C=AdbreakCore;
 const video=document.getElementById("stream");
-const logoCanvas=document.createElement("canvas"),frameCanvas=document.createElement("canvas");
+const logoCanvas=document.createElement("canvas"),frameCanvas=document.createElement("canvas"),layoutCanvas=document.createElement("canvas");
+layoutCanvas.width=192;layoutCanvas.height=108;
+const layoutCtx=layoutCanvas.getContext("2d",{willReadFrequently:true});
 logoCanvas.width=C.WIDTH;logoCanvas.height=C.HEIGHT;frameCanvas.width=32;frameCanvas.height=18;
 const logoCtx=logoCanvas.getContext("2d",{willReadFrequently:true});
 const frameCtx=frameCanvas.getContext("2d",{willReadFrequently:true});
@@ -72,9 +74,19 @@ async function tick(s){
     if(s.audio?.state!=="running"){await finish(s,"Audio output stopped.");return;}
     const g=response.geometry;
     if(!video.videoWidth||!video.videoHeight||video.readyState<2){resetDecision(s,"Waiting for video.");return;}
-    const bounds=C.frameBounds(s.profile,g,video.videoWidth/video.videoHeight,g?.fullscreen);
+    const aspect=video.videoWidth/video.videoHeight;
+    const sample={data:crop(layoutCtx,layoutCanvas,{x:0,y:0,w:1,h:1}),width:layoutCanvas.width,height:layoutCanvas.height};
+    const key=JSON.stringify([g?.bounds,g?.aspect,g?.fullscreen,aspect]);
+    const previous=s.layoutKey===key?s.layout:null;
+    let bounds;
+    if(s.profile.mode==="auto"){
+      const pictureAspect=s.profile.videoAspect||s.profile.bounds.w*s.profile.aspect/s.profile.bounds.h;
+      const layout=C.resolveAutoBounds(g,aspect,sample,pictureAspect,previous);
+      if(layout){s.layout=layout;s.layoutKey=key;bounds=layout.bounds;}
+    }else bounds=C.frameBounds(s.profile,g,aspect,g?.fullscreen,sample);
     const roi=C.mapRect(s.profile.roi,bounds);
-    if(!roi){resetDecision(s,"Video layout unavailable or changed. Recalibrate if needed.");return;}
+    s.layoutInfo=`Viewport ${g?.width??"?"}×${g?.height??"?"}; capture ${video.videoWidth}×${video.videoHeight}; ${bounds?"picture "+Math.round(bounds.w*100)+"% × "+Math.round(bounds.h*100)+"%":"no mapped picture"}.`;
+    if(!roi){resetDecision(s,"Video layout unavailable. "+s.layoutInfo);return;}
     if(blankFrame(crop(frameCtx,frameCanvas,bounds))){resetDecision(s,"Video is blank or protected; normal volume.");return;}
     const data=crop(logoCtx,logoCanvas,roi);
     const match=C.score(data,s.profile.template)??0;
@@ -91,7 +103,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     if(message.type==="STOP"){await stop(message.token);return {};}
     const s=session;if(!s||s.token!==message.token)throw Error("No matching media session.");
     switch(message.type){
-      case "STATE":return {state:{status:s.status,score:s.score,ad:s.decision.ad,volume:Math.round(s.target*100)}};
+      case "STATE":return {state:{status:s.status,score:s.score,ad:s.decision.ad,volume:Math.round(s.target*100),layoutInfo:s.layoutInfo||null}};
       case "OVERRIDE":s.override=message.override===true;updateGain(s,C.targetGain(s.decision,s.settings,s.override));return {};
       case "SETTINGS":s.settings=C.settings(message.settings);updateGain(s,C.targetGain(s.decision,s.settings,s.override));return {};
       default:throw Error("Unknown media request.");

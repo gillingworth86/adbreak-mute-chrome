@@ -27,11 +27,109 @@
     if(!validRect(roi)||!validRect(bounds))return null;
     return {x:bounds.x+roi.x*bounds.w,y:bounds.y+roi.y*bounds.h,w:roi.w*bounds.w,h:roi.h*bounds.h};
   }
-  function frameBounds(profile,geometry,frameAspect,fullscreen) {
+  const FULL={x:0,y:0,w:1,h:1};
+  // Fit an aspect-preserving rectangle inside a normalized rectangle in a pixel frame.
+  function containRect(box,contentAspect,frameAspect) {
+    if(!validRect(box)||!(contentAspect>0)||!(frameAspect>0))return null;
+    const boxAspect=box.w*frameAspect/box.h;
+    if(boxAspect>contentAspect){const w=box.h*contentAspect/frameAspect;return {x:box.x+(box.w-w)/2,y:box.y,w,h:box.h};}
+    const h=box.w*frameAspect/contentAspect;return {x:box.x,y:box.y+(box.h-h)/2,w:box.w,h};
+  }
+  // Confirm letterbox/pillarbox bands, rather than assuming every oddly-shaped
+  // video element contains an aspect-preserved picture.
+  function darkFraction(sample,rect) {
+    if(!sample?.data||!validRect(rect))return null;
+    const {data,width,height}=sample;
+    if(!(width>0&&height>0)||data.length!==width*height*4)return null;
+    let dark=0,total=0;
+    const x0=Math.max(0,Math.ceil(rect.x*width)),x1=Math.min(width,Math.floor((rect.x+rect.w)*width));
+    const y0=Math.max(0,Math.ceil(rect.y*height-1e-6)),y1=Math.min(height,Math.floor((rect.y+rect.h)*height+1e-6));
+    for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){const i=(y*width+x)*4;total++;if(Math.max(data[i],data[i+1],data[i+2])<=24)dark++;}
+    return total?dark/total:null;
+  }
+  function hasBlackBars(outer,inner,sample) {
+    if(!validRect(outer)||!validRect(inner)||!sample)return false;
+    const bands=[];
+    // Sample interior of each band, avoiding interpolation at the picture edge.
+    const dx=inner.x-outer.x,dy=inner.y-outer.y;
+    if(dx>outer.w*.02) {
+      bands.push({x:outer.x+dx*.15,y:inner.y+inner.h*.12,w:dx*.65,h:inner.h*.76});
+      bands.push({x:inner.x+inner.w+dx*.2,y:inner.y+inner.h*.12,w:dx*.65,h:inner.h*.76});
+    } else if(dy>outer.h*.02) {
+      bands.push({x:inner.x+inner.w*.12,y:outer.y+dy*.15,w:inner.w*.76,h:dy*.65});
+      bands.push({x:inner.x+inner.w*.12,y:inner.y+inner.h+dy*.2,w:inner.w*.76,h:dy*.65});
+    }
+    if(!bands.length)return false;
+    const middle={x:inner.x+inner.w*.15,y:inner.y+inner.h*.15,w:inner.w*.7,h:inner.h*.7};
+    const center=darkFraction(sample,middle);
+    return center!==null&&center<.75&&bands.every(b=>{const d=darkFraction(sample,b);return d!==null&&d>.88;});
+  }
+  // Some players hide their video element in a cross-origin iframe or report
+  // a clipped oversized element. Infer a centered picture only with strong
+  // two-sided black-band evidence and a known video aspect.
+  function inferCenteredPicture(sample,frameAspect,pictureAspect) {
+    if(!sample?.data||!(frameAspect>0)||!(pictureAspect>0))return null;
+    const {data,width,height}=sample;if(data.length!==width*height*4)return null;
+    const left=[],right=[];
+    for(let y=Math.floor(height*.12);y<Math.floor(height*.55);y++){
+      let l=-1,r=-1;
+      for(let x=0;x<width;x++){const i=(y*width+x)*4;if(Math.max(data[i],data[i+1],data[i+2])>32){if(l<0)l=x;r=x;}}
+      if(l>=width*.03&&r<=width*.97&&r-l>width*.25){left.push(l);right.push(r+1);}
+    }
+    if(left.length<height*.18)return null;
+    const median=a=>a.sort((x,y)=>x-y)[Math.floor(a.length/2)];
+    const x=median(left)/width,w=(median(right)-median(left))/width;
+    if(Math.abs(x+w/2-.5)>.04)return null;
+    const h=w*frameAspect/pictureAspect;
+    if(h<.2||h>1.01)return null;
+    // Locate the picture top from the central band. Require a contiguous
+    // run of non-black rows; a dark header or transition must not be guessed.
+    let y0=null;
+    for(let y=0;y<Math.floor(height*.3);y++){
+      let active=0;
+      for(let k=y;k<Math.min(height,y+5);k++){
+        const a=darkFraction(sample,{x:x+w*.2,y:k/height,w:w*.6,h:1/height});
+        if(a!==null&&a<.65)active++;
+      }
+      if(active>=4){y0=y/height;break;}
+    }
+    if(y0===null||y0+h>1.015)return null;
+    const box={x,y:y0,w,h:Math.min(h,1-y0)};
+    const outer={x:0,y:box.y,w:1,h:box.h};
+    return hasBlackBars(outer,box,sample)?box:null;
+  }
+  function resolveAutoBounds(geometry,frameAspect,sample,pictureAspect,previous=null) {
+    if(!(frameAspect>0))return null;
+    if(!validRect(geometry?.bounds)||!(geometry.aspect>0)){
+      const inferred=inferCenteredPicture(sample,frameAspect,pictureAspect);
+      return inferred?{bounds:inferred,viewport:FULL,geometryKey:"pixel-inferred"}:null;
+    }
+    // A tab capture can have a different aspect from Chrome's CSS viewport.
+    // Detect padding on its actual pixels to map the viewport into the frame.
+    let viewport=FULL;
+    if(Math.abs(geometry.aspect/frameAspect-1)>.025){
+      const contained=containRect(FULL,geometry.aspect,frameAspect);
+      if(!sample)return null;
+      if(hasBlackBars(FULL,contained,sample))viewport=contained;
+      else if(previous?.viewport)viewport=previous.viewport;
+    }
+    const projected=mapRect(geometry.bounds,viewport);
+    if(!validRect(projected))return null;
+    // Compute picture aspect in CSS coordinates, then project it. This supports
+    // a full-width player containing a centred 16:9 video with sidebars.
+    const expected=pictureAspect||geometry.videoAspect;
+    const cssPicture=containRect(geometry.bounds,expected,geometry.aspect);
+    const contained=mapRect(cssPicture,viewport);
+    let bounds=projected;
+    if(contained&&hasBlackBars(projected,contained,sample))bounds=contained;
+    else if(previous?.bounds&&previous?.geometryKey===JSON.stringify(geometry.bounds))bounds=previous.bounds;
+    return {bounds,viewport,geometryKey:JSON.stringify(geometry.bounds)};
+  }
+  function frameBounds(profile,geometry,frameAspect,fullscreen,sample,previous) {
     if(!profile || !Number.isFinite(frameAspect))return null;
-    if(profile.mode==="auto") {
-      if(!validRect(geometry?.bounds)||!Number.isFinite(geometry.aspect)||Math.abs(geometry.aspect/frameAspect-1)>0.08)return null;
-      return geometry.bounds;
+    if(profile.mode==="auto"){
+      const aspect=profile.videoAspect||profile.bounds?.w*profile.aspect/profile.bounds?.h;
+      return resolveAutoBounds(geometry,frameAspect,sample,aspect,previous)?.bounds||null;
     }
     if(profile.mode!=="manual"||!validRect(profile.bounds)||!Number.isFinite(profile.aspect)||Math.abs(frameAspect/profile.aspect-1)>0.035||fullscreen!==profile.fullscreen)return null;
     return profile.bounds;
@@ -72,6 +170,6 @@
     return next;
   }
   function targetGain(decision,config,override){return !override&&decision.ad?config.adVolume/100:1;}
-  root.AdbreakCore={WIDTH,HEIGHT,DEFAULT_SETTINGS,settings,validRect,relativeRect,mapRect,frameBounds,template,score,validateProfile,newDecision,decide,targetGain};
+  root.AdbreakCore={WIDTH,HEIGHT,DEFAULT_SETTINGS,settings,validRect,relativeRect,mapRect,containRect,resolveAutoBounds,frameBounds,template,score,validateProfile,newDecision,decide,targetGain};
   if(typeof module!=="undefined")module.exports=root.AdbreakCore;
 })(globalThis);
