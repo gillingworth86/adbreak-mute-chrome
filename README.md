@@ -1,50 +1,31 @@
-# Adbreak Mute (Chrome Extension)
+# Adbreak Mute (hardened Chrome extension)
 
-Adbreak Mute is a Manifest V3 Chrome extension that monitors a selected tab and auto-mutes during ad breaks when a calibrated logo region disappears.
+A Manifest V3 extension that locally detects IPL/team logo disappearance and mutes the selected streaming tab. Based on the upstream Apache-2.0 project.
 
-## What the MVP does
+## Install
 
-- Binds monitoring to a user-selected tab (from popup).
-- Samples frames using `chrome.tabs.captureVisibleTab()` via `chrome.alarms`.
-- Uses an offscreen document for canvas image processing (ROI dHash + Hamming distance).
-- Applies hysteresis:
-  - N consecutive logo-absent samples => auto-mute.
-  - M consecutive logo-present samples => auto-unmute.
-- Respects user mute intent:
-  - Never auto-unmutes if the tab is muted by user (`reason === "user"`).
-  - Auto-unmutes only when the extension previously auto-muted.
-- Includes calibration/options UI:
-  - Capture frame.
-  - Drag ROI selection.
-  - Save normalized ROI + reference dHash.
-  - Configure threshold and hysteresis.
-- Handles blank/black capture scenarios (DRM/protected playback) with clear status and manual fallback guidance.
+Download or clone this fork, open `chrome://extensions`, enable Developer mode, click **Load unpacked**, and select this repository folder.
 
-## Load the extension (unpacked)
+## Use
 
-1. Open Chrome and go to `chrome://extensions`.
-2. Turn on **Developer mode**.
-3. Click **Load unpacked**.
-4. Select this repository folder.
+1. Open an HTTP(S) streaming tab and click the toolbar extension.
+2. Capture the IPL logo; optionally capture the home-team logo.
+3. Click **Start monitoring**. Keep the selected tab active in its window.
+4. Stop monitoring from the popup or disable the extension toggle.
 
-## Basic usage
+## Security and privacy
 
-1. Open your stream tab and click the extension popup.
-2. Click **Start monitoring current tab**.
-3. Click **Open calibration/options**.
-4. In options:
-   - Click **Capture frame**.
-   - Drag a rectangle over the top-left logo/watermark region.
-   - Click **Save selected ROI**.
-   - Adjust threshold/hysteresis if needed and click **Save settings**.
-5. Keep the monitored tab active in its window while detection runs.
+- Temporary `activeTab` access only; no blanket website permissions or persistent tab metadata permission.
+- Captures are gated on the selected active tab and website. Frames are discarded if a tab switch or navigation is detected during capture, and monitoring stops on navigation or browser restart. Chrome's screenshot API is window-scoped, so a narrow capture race cannot be eliminated entirely; unrelated frames are not intentionally processed.
+- No external or localhost telemetry. Screenshot decoding and matching run locally; CSP blocks network connections.
+- Only derived template data and limited debug/status information are stored locally. Full screenshots are not persistently stored.
+- User-muted tabs are not intentionally unmuted; extension mute ownership is checked.
+- DRM/protected streams may produce blank frames. Chrome may also throttle sampling.
 
-## Notes and limitations
+## Tests
 
-- Screenshot sampling requires the monitored tab to be the active tab in its window.
-- Protected/DRM video may return blank frames; auto-detection will pause and surface an error.
-- Processing is fully local; screenshots are not uploaded.
+Run `node --test tests/security.test.cjs` with Node.js 20 or newer. The tests simulate Chrome APIs; live Chrome testing is still recommended.
 
 ## License
 
-Apache 2.0
+Apache-2.0; see LICENSE. This fork modifies the original extension for security and privacy.
