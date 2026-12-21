@@ -27,13 +27,14 @@ const SOFT_MATCH_THRESHOLD = 0.4;
 const ABSENT_SAMPLES_TO_MUTE = 4;
 const PRESENT_SAMPLES_TO_UNMUTE = 1;
 const LOGO_TRANSITION_GRACE_MS = 3500;
-const DEBUG_MIRROR_URL = "http://127.0.0.1:38241/log";
+// Hardened fork: no telemetry or external network requests.
 
 const DEFAULT_STATE = {
   enabled: true,
   monitoring: false,
   monitoredTabId: null,
   monitoredWindowId: null,
+  monitoredOrigin: null,
   templates: {
     ipl: null,
     team: null,
@@ -56,7 +57,13 @@ const DEFAULT_STATE = {
 };
 
 let monitorTickRunning = false;
-let offscreenCreationPromise = null;
+let operationQueue = Promise.resolve();
+let captureEpoch = 0;
+function serialize(operation) {
+  const result = operationQueue.then(operation, operation);
+  operationQueue = result.catch(() => {});
+  return result;
+}
 
 function withDefaults(state = {}) {
   const templates = state.templates || {};
@@ -67,6 +74,7 @@ function withDefaults(state = {}) {
     monitoring: Boolean(state.monitoring),
     monitoredTabId: Number.isInteger(state.monitoredTabId) ? state.monitoredTabId : null,
     monitoredWindowId: Number.isInteger(state.monitoredWindowId) ? state.monitoredWindowId : null,
+    monitoredOrigin: typeof state.monitoredOrigin === "string" ? state.monitoredOrigin : null,
     templates: {
       ipl: isValidTemplate(templates.ipl) ? templates.ipl : null,
       team: isValidTemplate(templates.team) ? templates.team : null,
@@ -188,21 +196,7 @@ function appendDebug(state, message) {
   });
   const line = `${stamp} ${message}`;
   next.runtime.debugLog = [line, ...next.runtime.debugLog].slice(0, 12);
-  mirrorDebugLine(line);
   return next;
-}
-
-function mirrorDebugLine(line) {
-  fetch(DEBUG_MIRROR_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      ts: Date.now(),
-      line,
-    }),
-  }).catch(() => {
-    // Local debug mirror is optional; keep extension behavior unaffected if unavailable.
-  });
 }
 
 async function clearMonitorAlarm() {
@@ -275,9 +269,10 @@ async function loadImageBitmapFromDataUrl(dataUrl) {
     throw new Error("Invalid image payload.");
   }
 
-  const response = await fetch(dataUrl);
-  const blob = await response.blob();
-  return createImageBitmap(blob);
+  const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  if (!match) throw new Error("Unexpected screenshot format.");
+  const bytes = Uint8Array.from(atob(match[1]), (character) => character.charCodeAt(0));
+  return createImageBitmap(new Blob([bytes], { type: "image/png" }));
 }
 
 function createCanvas(width, height) {
@@ -574,7 +569,7 @@ async function stopMonitoring(state, reason) {
   if (next.runtime.autoMuted && Number.isInteger(next.monitoredTabId)) {
     const tab = await getTabSafe(next.monitoredTabId);
 
-    if (tab?.mutedInfo?.muted && tab.mutedInfo.reason === "extension") {
+    if (tab?.mutedInfo?.muted && tab.mutedInfo.reason === "extension" && tab.mutedInfo.extensionId === chrome.runtime.id) {
       try {
         const updated = await chrome.tabs.update(tab.id, { muted: false });
         next.runtime.muted = Boolean(updated.mutedInfo?.muted);
@@ -586,6 +581,9 @@ async function stopMonitoring(state, reason) {
   }
 
   next.monitoring = false;
+  next.monitoredTabId = null;
+  next.monitoredWindowId = null;
+  next.monitoredOrigin = null;
   next.runtime.autoMuted = false;
   next.runtime.matchLabel = "Unknown";
   next.runtime.matchScore = null;
@@ -632,50 +630,39 @@ async function buildPopupState(preloadedState = null) {
   };
 }
 
-async function captureVisibleFromTab(tab) {
-  const liveTab = await getTabSafe(tab.id);
-
-  if (!liveTab?.id) {
-    throw new Error("Target tab is no longer available.");
+function webOrigin(tab) {
+  try {
+    const url = new URL(tab?.url);
+    return ["https:", "http:"].includes(url.protocol) ? url.origin : null;
+  } catch {
+    return null;
   }
+}
 
+// captureVisibleTab is window-scoped. Fail closed if the selected tab is not
+// active or its permission/origin changed; discard frames across tab changes.
+async function captureVisibleFromTab(tab, expectedOrigin = webOrigin(tab)) {
+  const epoch = captureEpoch;
+  const liveTab = await getTabSafe(tab.id);
+  if (!expectedOrigin || !liveTab?.active || webOrigin(liveTab) !== expectedOrigin) {
+    throw new Error("Selected web tab is no longer active or authorized.");
+  }
   const windowId = liveTab.windowId;
   const activeTabs = await chrome.tabs.query({ active: true, windowId });
-  const previousActiveTabId = activeTabs[0]?.id ?? null;
-  let switchedTabs = false;
-
-  if (previousActiveTabId !== liveTab.id) {
-    await chrome.tabs.update(liveTab.id, { active: true });
-    switchedTabs = true;
-    await delay(200);
+  if (activeTabs[0]?.id !== tab.id || captureEpoch !== epoch) {
+    throw new Error("Selected tab changed before capture.");
   }
-
-  let dataUrl;
-
-  try {
-    dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
-  } catch (error) {
-    throw new Error(buildCaptureFailureMessage(error));
-  } finally {
-    if (switchedTabs && Number.isInteger(previousActiveTabId) && previousActiveTabId !== liveTab.id) {
-      try {
-        await chrome.tabs.update(previousActiveTabId, { active: true });
-      } catch {
-        // Best effort only.
-      }
-    }
+  const dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
+  const after = await getTabSafe(tab.id);
+  const afterActive = await chrome.tabs.query({ active: true, windowId });
+  if (captureEpoch !== epoch || !after?.active || after.windowId !== windowId ||
+      webOrigin(after) !== expectedOrigin || afterActive[0]?.id !== tab.id) {
+    throw new Error("Selected tab changed during capture; frame discarded.");
   }
-
-  if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image")) {
+  if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/png;base64,")) {
     throw new Error("Capture returned an invalid frame.");
   }
-
-  return {
-    dataUrl,
-    tabId: liveTab.id,
-    windowId,
-    title: liveTab.title ?? "",
-  };
+  return { dataUrl, tabId: tab.id, windowId, origin: expectedOrigin };
 }
 
 async function captureTemplate(kind) {
@@ -686,9 +673,11 @@ async function captureTemplate(kind) {
   }
 
   let state = await getStoredState();
+  if (!state.enabled || !webOrigin(activeTab)) throw new Error("Select an authorized HTTP(S) stream tab.");
+  if (state.monitoring) state = await stopMonitoring(state, "Monitoring stopped for calibration.");
   state = appendDebug(
     state,
-    `Capture requested for ${kind === "ipl" ? "IPL" : "team"} logo from tab ${activeTab.id} (${activeTab.title || "untitled"}).`,
+    `Capture requested for ${kind === "ipl" ? "IPL" : "team"} logo.`,
   );
   await setStoredState(state);
 
@@ -696,13 +685,13 @@ async function captureTemplate(kind) {
   state = await getStoredState();
   state = appendDebug(
     state,
-    `Screenshot captured from tab ${capture.tabId} in window ${capture.windowId}.`,
+    "Screenshot captured from selected tab.",
   );
   await setStoredState(state);
 
   state = appendDebug(
     state,
-    `Sending screenshot to offscreen processor for ${kind === "ipl" ? "IPL" : "team"} template build.`,
+    "Processing screenshot locally for template build.",
   );
   await setStoredState(state);
 
@@ -726,8 +715,6 @@ async function captureTemplate(kind) {
   }
 
   state = await getStoredState();
-  state.monitoredTabId = capture.tabId;
-  state.monitoredWindowId = capture.windowId;
   state.templates[kind] = template.template;
   state.runtime.lastError = null;
   state.runtime.lastDecision = `${template.template.label} captured from current tab.`;
@@ -771,6 +758,20 @@ async function runMonitorTick() {
       return;
     }
 
+    if (!state.monitoredOrigin || webOrigin(monitoredTab) !== state.monitoredOrigin) {
+      state = await stopMonitoring(state, "Monitoring stopped: selected website or permission changed.");
+      await setStoredState(state);
+      return;
+    }
+    if (!monitoredTab.active) {
+      state.runtime.consecutivePresent = 0;
+      state.runtime.consecutiveAbsent = 0;
+      state.runtime.lastLogoSeenAt = null;
+      state.runtime.statusMessage = "Paused: select the monitored tab to resume.";
+      await setStoredState(state);
+      await scheduleNextMonitorTick();
+      return;
+    }
     state.runtime.muted = Boolean(monitoredTab.mutedInfo?.muted);
     state.runtime.mutedReason = monitoredTab.mutedInfo?.reason ?? null;
 
@@ -782,9 +783,10 @@ async function runMonitorTick() {
     }
 
     let dataUrl;
+    const sampleEpoch = captureEpoch;
 
     try {
-      dataUrl = await chrome.tabs.captureVisibleTab(monitoredTab.windowId, { format: "png" });
+      dataUrl = (await captureVisibleFromTab(monitoredTab, state.monitoredOrigin)).dataUrl;
     } catch (error) {
       const message = buildCaptureFailureMessage(error);
       state.runtime.lastError = message;
@@ -824,6 +826,18 @@ async function runMonitorTick() {
       return;
     }
 
+    const currentTab = await getTabSafe(monitoredTab.id);
+    if (captureEpoch !== sampleEpoch || !currentTab?.active || webOrigin(currentTab) !== state.monitoredOrigin) {
+      state.runtime.consecutivePresent = 0;
+      state.runtime.consecutiveAbsent = 0;
+      state.runtime.lastLogoSeenAt = null;
+      state.runtime.statusMessage = "Frame discarded: selected tab changed.";
+      await setStoredState(state);
+      await scheduleNextMonitorTick();
+      return;
+    }
+    state.runtime.muted = Boolean(currentTab.mutedInfo?.muted);
+    state.runtime.mutedReason = currentTab.mutedInfo?.reason ?? null;
     state.runtime.lastCaptureAt = Date.now();
     state.runtime.matchLabel = matchResult.matchLabel;
     state.runtime.matchScore = matchResult.matchScore;
@@ -860,7 +874,8 @@ async function runMonitorTick() {
         state.runtime.consecutivePresent >= PRESENT_SAMPLES_TO_UNMUTE &&
         state.runtime.autoMuted &&
         state.runtime.muted &&
-        state.runtime.mutedReason === "extension"
+        state.runtime.mutedReason === "extension" &&
+        currentTab.mutedInfo?.extensionId === chrome.runtime.id
       ) {
         const updated = await chrome.tabs.update(monitoredTab.id, { muted: false });
         state.runtime.autoMuted = false;
@@ -976,8 +991,8 @@ async function handleMessage(message) {
     case MESSAGE_TYPES.START_MONITORING_CURRENT_TAB: {
       const tab = await getActiveTabCurrentWindow();
 
-      if (!tab?.id) {
-        throw new Error("No active tab found in current window.");
+      if (!tab?.id || !webOrigin(tab)) {
+        throw new Error("Select an authorized HTTP(S) stream tab.");
       }
 
       let state = await getStoredState();
@@ -990,9 +1005,11 @@ async function handleMessage(message) {
         throw new Error("Capture the IPL logo before starting monitoring.");
       }
 
+      if (state.monitoring) state = await stopMonitoring(state, "Switching monitored tab.");
       state.monitoring = true;
       state.monitoredTabId = tab.id;
       state.monitoredWindowId = tab.windowId;
+      state.monitoredOrigin = webOrigin(tab);
       state.runtime.lastError = null;
       state.runtime.matchLabel = "Unknown";
       state.runtime.matchScore = null;
@@ -1007,7 +1024,7 @@ async function handleMessage(message) {
       state.runtime.lastCaptureAt = null;
       state = appendDebug(
         state,
-        `Monitoring started on tab ${tab.id} (${tab.title || "untitled"}).`,
+        "Monitoring started on selected tab.",
       );
 
       await clearMonitorAlarm();
@@ -1030,29 +1047,36 @@ async function handleMessage(message) {
   }
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
-  await initializeState();
-});
-
-chrome.runtime.onStartup.addListener(async () => {
-  await initializeState();
-
+async function resetMonitoringSession() {
   const state = await getStoredState();
+  const next = await stopMonitoring(state, "Start monitoring explicitly for this session.");
+  next.runtime.debugLog = [];
+  await setStoredState(next);
+}
 
-  if (state.enabled && state.monitoring) {
-    await scheduleNextMonitorTick(500);
+chrome.runtime.onInstalled.addListener(() => serialize(resetMonitoringSession));
+chrome.runtime.onStartup.addListener(() => serialize(resetMonitoringSession));
+
+chrome.tabs.onActivated.addListener(() => { captureEpoch += 1; });
+chrome.tabs.onUpdated.addListener((tabId, changes) => {
+  if (changes.url !== undefined || changes.status === "loading") {
+    captureEpoch += 1;
+    return serialize(async () => {
+      const state = await getStoredState();
+      if (state.monitoring && state.monitoredTabId === tabId) {
+        await setStoredState(await stopMonitoring(state, "Monitoring stopped: selected tab navigated."));
+      }
+    });
   }
 });
-
-chrome.tabs.onRemoved.addListener(async (tabId) => {
-  let state = await getStoredState();
-
-  if (state.monitoredTabId === tabId) {
-    state = await stopMonitoring(state, "Monitored tab was closed.");
-    state.monitoredTabId = null;
-    state.monitoredWindowId = null;
-    await setStoredState(state);
-  }
+chrome.tabs.onRemoved.addListener((tabId) => {
+  captureEpoch += 1;
+  return serialize(async () => {
+    const state = await getStoredState();
+    if (state.monitoredTabId === tabId) {
+      await setStoredState(await stopMonitoring(state, "Monitored tab was closed."));
+    }
+  });
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -1060,7 +1084,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     return;
   }
 
-  runMonitorTick().catch(async (error) => {
+  serialize(async () => runMonitorTick().catch(async (error) => {
     let state = await getStoredState();
     state.runtime.lastError = `Monitoring failure: ${error?.message || "Unknown error."}`;
     state.runtime.statusMessage = state.runtime.lastError;
@@ -1070,17 +1094,18 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     if (state.enabled && state.monitoring) {
       await scheduleNextMonitorTick();
     }
-  });
+  }));
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html")) return false;
   const knownMessage = Object.values(MESSAGE_TYPES).includes(message?.type);
 
   if (!knownMessage) {
     return false;
   }
 
-  handleMessage(message)
+  serialize(() => handleMessage(message))
     .then((result) => {
       sendResponse({ ok: true, ...result });
     })
@@ -1091,6 +1116,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true;
 });
 
-initializeState().catch(() => {
+serialize(initializeState).catch(() => {
   // Keep startup resilient if initialization fails; next user action retries through handlers.
 });
