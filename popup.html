@@ -1,42 +1,12 @@
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Adbreak Mute</title>
-    <link rel="stylesheet" href="popup.css" />
-  </head>
-  <body>
-    <main class="popup">
-      <div class="topbar">
-        <h1>Adbreak Mute</h1>
-        <label class="toggle-row" for="enable-toggle">
-          <span>On</span>
-          <input id="enable-toggle" type="checkbox" />
-        </label>
-      </div>
-
-      <p class="intro">Capture the saved logos once, then monitor the current tab.</p>
-
-      <div class="actions">
-        <button id="capture-ipl-btn" type="button">Capture IPL logo</button>
-        <button id="capture-team-btn" type="button">Capture home team logo</button>
-        <button id="monitor-btn" type="button">Start monitoring</button>
-        <button id="clear-btn" type="button" class="secondary">Clear saved logos</button>
-      </div>
-
-      <div class="status-grid">
-        <p><span>Saved logos</span><strong id="template-line">None saved</strong></p>
-        <p><span>Monitoring</span><strong id="monitored-line">Stopped</strong></p>
-        <p><span>Detected</span><strong id="match-line">Unknown</strong></p>
-        <p><span>Audio</span><strong id="muted-line">Unknown</strong></p>
-        <p><span>Decision</span><strong id="decision-line">Idle.</strong></p>
-      </div>
-
-      <p id="status-line" class="status">Loading status...</p>
-      <pre id="debug-log" class="debug-log">No debug events yet.</pre>
-    </main>
-
-    <script src="popup.js"></script>
-  </body>
-</html>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Adbreak Mute</title><link rel="stylesheet" href="popup.css"></head><body>
+<header><h1>Adbreak Mute</h1><span id="session" class="badge">Stopped</span></header>
+<p id="profile">No logo calibrated</p>
+<div class="actions"><button id="calibrate">Calibrate logo</button><button id="toggle" class="primary">Start monitoring</button></div>
+<div id="status" role="status">Ready.</div>
+<section id="runtime" hidden><div class="runtime"><span>Logo match <strong id="score">—</strong></span><span>Audio <strong id="gain">100%</strong></span></div><button id="override">Manual override</button><button id="stop">Stop monitoring</button></section>
+<form id="settings"><h2>Ad audio</h2><label for="adVolume">Volume during ads <output id="volumeValue">0%</output></label><input id="adVolume" type="range" min="0" max="100" step="1">
+<div class="grid"><label>Fade out (ms)<input type="number" id="fadeOut" min="0" max="3000" step="50"></label><label>Fade in (ms)<input type="number" id="fadeIn" min="0" max="3000" step="50"></label></div>
+<details><summary>Detection settings</summary><label>Logo match threshold<input type="number" id="threshold" min="0.3" max="0.95" step="0.01"></label><div class="grid"><label>Absent frames<input id="absentSamples" type="number" min="1" max="15"></label><label>Present frames<input id="presentSamples" type="number" min="1" max="15"></label></div></details>
+<button type="submit">Save settings</button></form>
+<footer>Fullscreen: Alt+Shift+C to calibrate · Alt+Shift+M to toggle · Alt+Shift+U to override. Shortcuts can be changed in Chrome.</footer>
+<script src="core.js"></script><script src="popup.js"></script></body></html>

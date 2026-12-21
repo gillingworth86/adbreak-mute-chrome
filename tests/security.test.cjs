@@ -1,94 +1,131 @@
-const test = require("node:test");
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-const source = fs.readFileSync(path.join(__dirname, "../background.js"), "utf8");
-const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../manifest.json"), "utf8"));
-function event() {
-  return { listener: null, addListener(fn) { this.listener = fn; } };
+const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),path=require("node:path"),vm=require("node:vm");
+const root=path.join(__dirname,".."),read=n=>fs.readFileSync(path.join(root,n),"utf8");
+const C=require("../core.js"),manifest=JSON.parse(read("manifest.json"));
+const rect=(x,y,w,h)=>({x,y,w,h});
+const base=rect(.1,.2,.8,.6),roi=rect(.8,.05,.15,.1);
+function image(kind){
+  const data=new Uint8ClampedArray(C.WIDTH*C.HEIGHT*4);
+  for(let y=0;y<C.HEIGHT;y++)for(let x=0;x<C.WIDTH;x++){
+    let value=kind==="blank"?0:kind==="logo"?(x>12&&x<50&&y>7&&y<25?245:30):kind==="altered"?(x>12&&x<50&&y>7&&y<25?220:45):(y%8<4?220:40);
+    const i=(y*C.WIDTH+x)*4;data[i]=data[i+1]=data[i+2]=value;data[i+3]=255;
+  }
+  return data;
 }
-async function fixture() {
-  let stored = {};
-  let calls = 0;
-  let duringCapture = null;
-  const tab = { id: 1, windowId: 2, active: true, url: "https://stream.example/watch", mutedInfo: { muted: false } };
-  const chrome = {
-    runtime: { id: "test", getURL: p => "chrome-extension://test/" + p, onInstalled: event(), onStartup: event(), onMessage: event() },
-    storage: { local: { get: async () => structuredClone(stored), set: async next => { stored = structuredClone(next); } } },
-    tabs: {
-      get: async () => ({ ...tab }),
-      query: async () => tab.active ? [{ ...tab }] : [{ id: 3, windowId: 2, active: true, url: "https://other.example" }],
-      captureVisibleTab: async () => { calls++; if (duringCapture) duringCapture(); return "data:image/png;base64,AAAA"; },
-      update: async (id, changes) => { tab.mutedInfo = { muted: changes.muted, reason: "extension", extensionId: "test" }; return { ...tab }; },
-      onActivated: event(), onUpdated: event(), onRemoved: event()
-    },
-    alarms: { clear: async () => true, create: async () => {}, onAlarm: event() }
-  };
-  const ctx = vm.createContext({ chrome, URL, console, setTimeout, Date });
-  vm.runInContext(source, ctx);
-  await vm.runInContext("operationQueue", ctx);
-  return { tab, chrome, run: code => vm.runInContext(code, ctx), count: () => calls, switchDuringCapture: fn => { duringCapture = fn; } };
+const profile={name:"Test",mode:"auto",bounds:base,roi,aspect:16/9,fullscreen:false,template:C.template(image("logo"))};
+test("least privilege and no network APIs",()=>{
+ assert.deepEqual(manifest.permissions,["activeTab","storage","scripting","tabCapture","offscreen"]);
+ assert.equal(manifest.host_permissions,undefined);assert.equal(manifest.content_scripts,undefined);
+ assert.match(manifest.content_security_policy.extension_pages,/connect-src 'none'/);
+ for(const filename of ["background.js","offscreen.js","options.js","popup.js","geometry.js","core.js"]){assert.doesNotMatch(read(filename),/\bfetch\s*\(|XMLHttpRequest|WebSocket|127\.0\.0\.1|MediaRecorder/);}
+ assert.equal(manifest.minimum_chrome_version,"116");assert.equal(Object.keys(manifest.commands).length,3);
+});
+test("logo coordinates follow resized and fullscreen viewport",()=>{
+ const absolute=C.mapRect(roi,base),relative=C.relativeRect(absolute,base);
+ for(const k of ["x","y","w","h"])assert.ok(Math.abs(relative[k]-roi[k])<1e-9);
+ assert.deepEqual(C.mapRect(roi,rect(0,0,1,1)),roi);
+ assert.equal(C.relativeRect(rect(0,0,.1,.1),base),null);
+});
+test("automatic layout validates frame aspect and missing video",()=>{
+ assert.deepEqual(C.frameBounds(profile,{bounds:base,aspect:16/9},16/9,false),base);
+ assert.equal(C.frameBounds(profile,{bounds:base,aspect:16/9},4/3,false),null);
+ assert.equal(C.frameBounds(profile,null,16/9,false),null);
+});
+test("manual layout rejects fullscreen or aspect changes",()=>{
+ const p={...profile,mode:"manual"};
+ assert.deepEqual(C.frameBounds(p,null,16/9,false),base);
+ assert.equal(C.frameBounds(p,null,16/9,true),null);
+ assert.equal(C.frameBounds(p,null,4/3,false),null);
+});
+test("edge detector matches same logo and distinguishes changed pattern",()=>{
+ assert.ok(C.score(image("logo"),profile.template)>.99);
+ assert.ok(C.score(image("altered"),profile.template)>.98);
+ assert.ok(C.score(image("different"),profile.template)<.66);
+ assert.equal(C.score(image("blank"),profile.template),null);
+ assert.throws(()=>C.template(image("blank")));
+});
+test("decision hysteresis, pause, gain and override",()=>{
+ const s=C.settings({adVolume:25,absentSamples:3,presentSamples:2});
+ let d=C.newDecision();
+ for(let i=0;i<2;i++)d=C.decide(d,.2,s);assert.equal(d.ad,false);
+ d=C.decide(d,.2,s);assert.equal(d.ad,true);assert.equal(C.targetGain(d,s,false),.25);assert.equal(C.targetGain(d,s,true),1);
+ d=C.decide(d,.9,s);assert.equal(d.ad,true);d=C.decide(d,.9,s);assert.equal(d.ad,false);
+ assert.deepEqual(C.decide({...d,ad:true},null,s),C.newDecision());
+ assert.equal(C.settings({adVolume:-10}).adVolume,0);assert.equal(C.settings({adVolume:120}).adVolume,100);
+ assert.equal(C.settings(null).adVolume,0);assert.equal(C.validateProfile(profile),true);
+});
+test("automatic video geometry accounts for letterboxing",()=>{
+ const video={videoWidth:1920,videoHeight:1080,clientWidth:1000,clientHeight:1000,clientLeft:0,clientTop:0,getBoundingClientRect:()=>({left:0,top:0,width:1000,height:1000})};
+ const doc={querySelectorAll:s=>s==="video"?[video]:[],fullscreenElement:null,defaultView:{getComputedStyle:()=>({display:"block",visibility:"visible",objectFit:"contain",objectPosition:"50% 50%"})}};
+ const ctx=vm.createContext({window:{innerWidth:1000,innerHeight:1000},screen:{height:1200},document:doc});
+ vm.runInContext(read("geometry.js"),ctx);const g=vm.runInContext("readVideoGeometry()",ctx);
+ assert.equal(g.bounds.x,0);assert.equal(g.bounds.w,1);assert.ok(Math.abs(g.bounds.y-.21875)<.00001);assert.equal(g.bounds.h,.5625);
+});
+function event(){return {addListener(fn){this.listener=fn;}};}
+async function fixture(){
+ let local={adbreakConfigV3:{settings:C.DEFAULT_SETTINGS,profile}},session={},offscreen=false;const calls=[];
+ let selected={id:7,windowId:2,active:true,url:"https://stream.example/match",mutedInfo:{muted:false},status:"complete"};
+ const store=ref=>({get:async key=>({[key]:structuredClone(ref()[key])}),set:async value=>Object.assign(ref(),structuredClone(value)),remove:async key=>{delete ref()[key];}});
+ const chrome={
+  runtime:{id:"test",getURL:p=>"chrome-extension://test/"+p,getContexts:async()=>offscreen?[{}]:[],sendMessage:async m=>{calls.push(m);return {ok:true,state:{status:"Monitoring",volume:100}};},onMessage:event(),onStartup:event(),onInstalled:event()},
+  storage:{local:store(()=>local),session:store(()=>session)},
+  tabs:{query:async()=>[selected],get:async()=>selected,captureVisibleTab:async()=>{calls.push("screenshot");return "data:image/jpeg;base64,AAAA";},create:async()=>{calls.push("editor");return {id:8};},onUpdated:event(),onActivated:event(),onRemoved:event()},
+  scripting:{executeScript:async args=>{calls.push({geometry:args.target.tabId});return [{result:{bounds:base,aspect:16/9,fullscreen:true}}];}},
+  tabCapture:{getMediaStreamId:async args=>{calls.push({capture:args.targetTabId});return "id";}},
+  offscreen:{createDocument:async()=>{offscreen=true;},closeDocument:async()=>{offscreen=false;}},
+  action:{setBadgeText:async()=>{},setBadgeBackgroundColor:async()=>{},setTitle:async()=>{}},
+  commands:{onCommand:event()}
+ };
+ const ctx=vm.createContext({chrome,URL,crypto:{randomUUID:()=>"token"},console,structuredClone});
+ ctx.importScripts=(...names)=>{for(const n of names)vm.runInContext(read(n),ctx);};
+ vm.runInContext(read("background.js"),ctx);
+ const run=s=>vm.runInContext(s,ctx);
+ return {chrome,run,calls,session,get selected(){return selected;},set selected(t){selected=t;},send:(type,url="popup.html",extra={},tabId)=>new Promise(resolve=>{const accepted=chrome.runtime.onMessage.listener({target:"background",type,...extra},{id:"test",url:"chrome-extension://test/"+url,...(tabId?{tab:{id:tabId}}:{})},resolve);if(!accepted)resolve(null);})};
 }
-test("manifest uses least privilege and blocks network connections", () => {
-  assert.deepEqual(manifest.permissions, ["activeTab", "storage", "alarms"]);
-  assert.equal(manifest.host_permissions, undefined);
-  assert.match(manifest.content_security_policy.extension_pages, /connect-src 'none'/);
-  assert.doesNotMatch(source, /\bfetch\s*\(|XMLHttpRequest|WebSocket|127\.0\.0\.1/);
+test("monitoring binds stream to selected tab and does not use screenshots",async()=>{
+ const f=await fixture();const result=await f.send("TOGGLE");
+ assert.equal(result.ok,true);assert.ok(f.calls.some(c=>c.capture===7));assert.ok(!f.calls.includes("screenshot"));
+ assert.equal(f.session.adbreakRunV3.tabId,7);assert.equal(f.session.adbreakRunV3.origin,"https://stream.example");
+ await f.send("STOP");assert.equal(f.session.adbreakRunV3,undefined);assert.ok(f.calls.some(c=>c.type==="STOP"));
 });
-test("active authorized tab can capture", async () => {
-  const f = await fixture();
-  const frame = await f.run("captureVisibleFromTab({id: 1, url: 'https://stream.example/watch'})");
-  assert.equal(frame.tabId, 1);
-  assert.equal(f.count(), 1);
+test("calibration captures before opening editor and restricts draft to editor",async()=>{
+ const f=await fixture();assert.equal((await f.send("CALIBRATE")).ok,true);
+ assert.ok(f.calls.indexOf("screenshot")<f.calls.indexOf("editor"));
+ assert.equal((await f.send("GET_DRAFT","options.html",{},9)).ok,false);
+ const r=await f.send("GET_DRAFT","options.html",{},8);assert.equal(r.ok,true);assert.equal(r.draft.geometry.fullscreen,true);
+ await f.send("CANCEL_DRAFT","options.html",{},8);assert.equal(f.session.adbreakDraftV3,undefined);
 });
-test("inactive, unauthorized or changed-origin tab cannot capture", async () => {
-  const f = await fixture();
-  f.tab.active = false;
-  await assert.rejects(f.run("captureVisibleFromTab({id: 1, url: 'https://stream.example/watch'})"));
-  f.tab.active = true;
-  f.tab.url = "https://other.example";
-  await assert.rejects(f.run("captureVisibleFromTab({id: 1, url: 'https://stream.example/watch'})"));
-  delete f.tab.url;
-  await assert.rejects(f.run("captureVisibleFromTab({id: 1, url: 'https://stream.example/watch'})"));
-  assert.equal(f.count(), 0);
+test("navigation or manual tab mute releases session",async()=>{
+ const f=await fixture();await f.send("TOGGLE");f.chrome.tabs.onUpdated.listener(7,{status:"loading"});await f.run("queue");assert.equal(f.session.adbreakRunV3,undefined);
+ await f.send("TOGGLE");f.chrome.tabs.onUpdated.listener(7,{mutedInfo:{muted:true}});await f.run("queue");assert.equal(f.session.adbreakRunV3,undefined);
 });
-test("tab switch during capture discards frame", async () => {
-  const f = await fixture();
-  f.switchDuringCapture(() => { f.tab.active = false; f.chrome.tabs.onActivated.listener(); });
-  await assert.rejects(f.run("captureVisibleFromTab({id: 1, url: 'https://stream.example/watch'})"), /discarded/);
-  assert.equal(f.count(), 1);
+test("cross-origin geometry and unauthorized senders fail closed",async()=>{
+ const f=await fixture();await f.send("TOGGLE");
+ assert.equal(await f.send("GEOMETRY","popup.html",{token:"token"}),null);
+ assert.equal(await f.send("STATE","debug.html"),null);
+ f.selected={...f.selected,url:"https://different.example"};
+ assert.equal((await f.send("GEOMETRY","offscreen.html",{token:"token"})).ended,true);
 });
-test("monitoring loop pauses on inactive tab without capturing", async () => {
-  const f = await fixture();
-  await f.run("setStoredState({...DEFAULT_STATE, monitoring:true, monitoredTabId:1, monitoredWindowId:2, monitoredOrigin:'https://stream.example'})");
-  f.tab.active = false;
-  await f.run("runMonitorTick()");
-  assert.equal(f.count(), 0);
-  assert.match((await f.run("getStoredState()")).runtime.statusMessage, /Paused/);
-});
-test("navigation and browser startup stop monitoring", async () => {
-  const f = await fixture();
-  const start = () => f.run("setStoredState({...DEFAULT_STATE, monitoring:true, monitoredTabId:1, monitoredWindowId:2, monitoredOrigin:'https://stream.example'})");
-  await start();
-  await f.chrome.tabs.onUpdated.listener(1, { status: "loading" });
-  assert.equal((await f.run("getStoredState()")).monitoring, false);
-  await start();
-  await f.chrome.runtime.onStartup.listener();
-  assert.equal((await f.run("getStoredState()")).monitoring, false);
-});
-test("messages from non-popup senders are rejected", async () => {
-  const f = await fixture();
-  const listener = f.chrome.runtime.onMessage.listener;
-  assert.equal(listener({type:"GET_STATE"}, {id:"other",url:"chrome-extension://other/popup.html"}, () => assert.fail()), false);
-  assert.equal(listener({type:"GET_STATE"}, {id:"test",url:"chrome-extension://test/debug.html"}, () => assert.fail()), false);
-  await new Promise(resolve => {
-    assert.equal(listener({type:"GET_STATE"},{id:"test",url:"chrome-extension://test/popup.html"}, result => { assert.equal(result.ok,true); resolve(); }), true);
-  });
-});
-test("stop does not unmute another extension's tab", async () => {
-  const f = await fixture();
-  f.tab.mutedInfo = {muted:true, reason:"extension", extensionId:"other"};
-  await f.run("stopMonitoring({...DEFAULT_STATE, monitoredTabId:1, runtime:{...DEFAULT_STATE.runtime,autoMuted:true}}, 'Stop')");
-  assert.equal(f.tab.mutedInfo.muted, true);
+
+test("offscreen media lifecycle, real gain commands and fail-open behavior",async()=>{
+ const writes=[],tracks=[{stop(){writes.push("stop-audio");},addEventListener(){}},{stop(){writes.push("stop-video");},addEventListener(){}}];
+ const stream={getTracks:()=>tracks,getAudioTracks:()=>[tracks[0]],getVideoTracks:()=>[tracks[1]]};
+ const audioParam={value:1,cancelAndHoldAtTime:t=>writes.push(["hold",t]),setValueAtTime:(v,t)=>writes.push(["set",v,t]),linearRampToValueAtTime:(v,t)=>writes.push(["ramp",v,t])};
+ class Audio {constructor(){this.state="suspended";this.currentTime=5;this.destination={};}createGain(){return {gain:audioParam,connect:()=>{}};}createMediaStreamSource(){return {connect:gain=>gain};}async resume(){this.state="running";}async close(){this.state="closed";writes.push("close-audio");}}
+ const video={videoWidth:1920,videoHeight:1080,readyState:4,play:async()=>{},pause:()=>writes.push("pause"),srcObject:null};
+ const document={getElementById:()=>video,createElement:()=>({getContext:()=>({drawImage(){},getImageData:()=>({data:image("logo")})})})};
+ const chrome={runtime:{id:"test",getURL:p=>"chrome-extension://test/"+p,onMessage:event(),sendMessage:async()=>({ok:true,geometry:{bounds:base,aspect:16/9,fullscreen:false}})}};
+ const ctx=vm.createContext({chrome,document,AudioContext:Audio,navigator:{mediaDevices:{getUserMedia:async()=>stream}},setTimeout:()=>1,clearTimeout(){},console});
+ vm.runInContext(read("core.js"),ctx);vm.runInContext(read("offscreen.js"),ctx);
+ ctx.msg={token:"token",streamId:"stream",profile,settings:{adVolume:20,fadeOut:300,fadeIn:500}};
+ await vm.runInContext("start(msg)",ctx);
+ assert.equal(video.srcObject,stream);
+ vm.runInContext("session.decision.ad=true;updateGain(session,C.targetGain(session.decision,session.settings,false))",ctx);
+ assert.deepEqual(writes.at(-1),["ramp",.2,5.3]);
+ vm.runInContext("session.override=true;updateGain(session,C.targetGain(session.decision,session.settings,true))",ctx);
+ assert.deepEqual(writes.at(-1),["ramp",1,5.5]);
+ vm.runInContext("resetDecision(session,'Invalid geometry')",ctx);
+ assert.deepEqual(writes.at(-1),["set",1,5]);
+ await vm.runInContext("stop('token')",ctx);
+ assert.equal(video.srcObject,null);
+ assert.ok(writes.includes("stop-audio")&&writes.includes("stop-video")&&writes.includes("close-audio"));
 });

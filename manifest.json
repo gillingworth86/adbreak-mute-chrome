@@ -2,11 +2,13 @@
   "manifest_version": 3,
   "name": "Adbreak Mute",
   "description": "Automatically mute ad breaks by detecting logo disappearance in a monitored tab.",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "permissions": [
     "activeTab",
     "storage",
-    "alarms"
+    "scripting",
+    "tabCapture",
+    "offscreen"
   ],
   "background": {
     "service_worker": "background.js"
@@ -27,5 +29,26 @@
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+  },
+  "minimum_chrome_version": "116",
+  "commands": {
+    "calibrate": {
+      "suggested_key": {
+        "default": "Alt+Shift+C"
+      },
+      "description": "Capture logo calibration frame"
+    },
+    "toggle-monitor": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "Start or stop monitoring"
+    },
+    "toggle-override": {
+      "suggested_key": {
+        "default": "Alt+Shift+U"
+      },
+      "description": "Toggle manual audio override"
+    }
   }
 }

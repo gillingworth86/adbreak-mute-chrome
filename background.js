@@ -1,1121 +1,133 @@
-const MESSAGE_TYPES = {
-  GET_STATE: "GET_STATE",
-  SET_ENABLED: "SET_ENABLED",
-  START_MONITORING_CURRENT_TAB: "START_MONITORING_CURRENT_TAB",
-  STOP_MONITORING: "STOP_MONITORING",
-  CAPTURE_IPL_TEMPLATE: "CAPTURE_IPL_TEMPLATE",
-  CAPTURE_TEAM_TEMPLATE: "CAPTURE_TEAM_TEMPLATE",
-  CLEAR_TEMPLATES: "CLEAR_TEMPLATES",
-};
-
-const STORAGE_KEY = "appState";
-const MONITOR_ALARM = "monitor-sample";
-const SAMPLE_INTERVAL_MS = 700;
-const SEARCH_REGION = {
-  x: 0.02,
-  y: 0.02,
-  w: 0.32,
-  h: 0.22,
-};
-const SEGMENT_DEFS = [
-  { name: "full", x: 0.02, y: 0.08, w: 0.72, h: 0.82 },
-  { name: "body", x: 0.12, y: 0.26, w: 0.55, h: 0.64 },
-  { name: "lower", x: 0.08, y: 0.44, w: 0.62, h: 0.46 },
-];
-const MATCH_THRESHOLD = 0.52;
-const SOFT_MATCH_THRESHOLD = 0.4;
-const ABSENT_SAMPLES_TO_MUTE = 4;
-const PRESENT_SAMPLES_TO_UNMUTE = 1;
-const LOGO_TRANSITION_GRACE_MS = 3500;
-// Hardened fork: no telemetry or external network requests.
-
-const DEFAULT_STATE = {
-  enabled: true,
-  monitoring: false,
-  monitoredTabId: null,
-  monitoredWindowId: null,
-  monitoredOrigin: null,
-  templates: {
-    ipl: null,
-    team: null,
-  },
-  runtime: {
-    matchLabel: "Unknown",
-    matchScore: null,
-    lastDecision: "Idle.",
-    statusMessage: "Capture the IPL logo, optionally capture the home team logo, then start monitoring.",
-    lastError: null,
-    debugLog: [],
-    consecutivePresent: 0,
-    consecutiveAbsent: 0,
-    lastLogoSeenAt: null,
-    autoMuted: false,
-    muted: null,
-    mutedReason: null,
-    lastCaptureAt: null,
-  },
-};
-
-let monitorTickRunning = false;
-let operationQueue = Promise.resolve();
-let captureEpoch = 0;
-function serialize(operation) {
-  const result = operationQueue.then(operation, operation);
-  operationQueue = result.catch(() => {});
-  return result;
+// Modified fork: media session broker; no external network access.
+importScripts("core.js","geometry.js");
+const C=AdbreakCore;
+const LOCAL="adbreakConfigV3", RUN="adbreakRunV3", DRAFT="adbreakDraftV3";
+const OFFSCREEN=chrome.runtime.getURL("offscreen.html"), POPUP=chrome.runtime.getURL("popup.html"), OPTIONS=chrome.runtime.getURL("options.html");
+let queue=Promise.resolve(),epoch=0;
+function serialize(fn){const result=queue.then(fn,fn);queue=result.catch(()=>{});return result;}
+async function config(){const raw=(await chrome.storage.local.get(LOCAL))[LOCAL]||{};return {settings:C.settings(raw.settings),profile:C.validateProfile(raw.profile)?raw.profile:null};}
+async function running(){return (await chrome.storage.session.get(RUN))[RUN]||null;}
+async function tab(id){try{return await chrome.tabs.get(id);}catch{return null;}}
+function origin(t){try{const u=new URL(t?.url);return ["http:","https:"].includes(u.protocol)?u.origin:null;}catch{return null;}}
+async function activeTab(){const [t]=await chrome.tabs.query({active:true,lastFocusedWindow:true});return t;}
+async function geometry(id){try{const [result]=await chrome.scripting.executeScript({target:{tabId:id},func:readVideoGeometry});return result?.result||null;}catch{return null;}}
+async function hasOffscreen(){return (await chrome.runtime.getContexts({contextTypes:["OFFSCREEN_DOCUMENT"],documentUrls:[OFFSCREEN]})).length>0;}
+async function sendOffscreen(type,payload={}){const result=await chrome.runtime.sendMessage({target:"offscreen",type,...payload});if(!result?.ok)throw Error(result?.error||"Media processing unavailable.");return result;}
+async function clearRun(reason="Monitoring stopped."){
+  const old=await running();
+  await chrome.storage.session.remove(RUN);
+  if(await hasOffscreen()){try{await sendOffscreen("STOP",{token:old?.token});}catch{}finally{try{await chrome.offscreen.closeDocument();}catch{}}}
+  await chrome.action.setBadgeText({text:""});
+  await chrome.action.setTitle({title:"Adbreak Mute"});
+  return {status:reason};
 }
-
-function withDefaults(state = {}) {
-  const templates = state.templates || {};
-  const runtime = state.runtime || {};
-
-  return {
-    enabled: typeof state.enabled === "boolean" ? state.enabled : DEFAULT_STATE.enabled,
-    monitoring: Boolean(state.monitoring),
-    monitoredTabId: Number.isInteger(state.monitoredTabId) ? state.monitoredTabId : null,
-    monitoredWindowId: Number.isInteger(state.monitoredWindowId) ? state.monitoredWindowId : null,
-    monitoredOrigin: typeof state.monitoredOrigin === "string" ? state.monitoredOrigin : null,
-    templates: {
-      ipl: isValidTemplate(templates.ipl) ? templates.ipl : null,
-      team: isValidTemplate(templates.team) ? templates.team : null,
-    },
-    runtime: {
-      matchLabel:
-        typeof runtime.matchLabel === "string" ? runtime.matchLabel : DEFAULT_STATE.runtime.matchLabel,
-      matchScore: Number.isFinite(Number(runtime.matchScore)) ? Number(runtime.matchScore) : null,
-      lastDecision:
-        typeof runtime.lastDecision === "string"
-          ? runtime.lastDecision
-          : DEFAULT_STATE.runtime.lastDecision,
-      statusMessage:
-        typeof runtime.statusMessage === "string"
-          ? runtime.statusMessage
-          : DEFAULT_STATE.runtime.statusMessage,
-      lastError:
-        typeof runtime.lastError === "string" ? runtime.lastError : DEFAULT_STATE.runtime.lastError,
-      debugLog: Array.isArray(runtime.debugLog)
-        ? runtime.debugLog.filter((entry) => typeof entry === "string").slice(0, 12)
-        : DEFAULT_STATE.runtime.debugLog,
-      consecutivePresent: Number.isInteger(runtime.consecutivePresent) && runtime.consecutivePresent >= 0
-        ? runtime.consecutivePresent
-        : 0,
-      consecutiveAbsent: Number.isInteger(runtime.consecutiveAbsent) && runtime.consecutiveAbsent >= 0
-        ? runtime.consecutiveAbsent
-        : 0,
-      lastLogoSeenAt: Number.isFinite(Number(runtime.lastLogoSeenAt))
-        ? Number(runtime.lastLogoSeenAt)
-        : null,
-      autoMuted: Boolean(runtime.autoMuted),
-      muted: typeof runtime.muted === "boolean" ? runtime.muted : DEFAULT_STATE.runtime.muted,
-      mutedReason:
-        typeof runtime.mutedReason === "string" ? runtime.mutedReason : DEFAULT_STATE.runtime.mutedReason,
-      lastCaptureAt: Number.isFinite(Number(runtime.lastCaptureAt))
-        ? Number(runtime.lastCaptureAt)
-        : DEFAULT_STATE.runtime.lastCaptureAt,
-    },
+async function start(t){
+  const website=origin(t);
+  if(!t?.id||!website||!t.active)throw Error("Open and select an authorized streaming tab.");
+  if(t.mutedInfo?.muted)throw Error("Unmute the selected tab before starting.");
+  const cfg=await config();if(!cfg.profile)throw Error("Calibrate a logo first.");
+  if(await running())await clearRun("Switching monitoring session.");
+  const token=crypto.randomUUID();
+  const session={token,tabId:t.id,origin:website,override:false};
+  let streamId;
+  try{
+    // User gesture is the toolbar action or Chrome command. Target exactly one tab.
+    await chrome.offscreen.createDocument({url:"offscreen.html",reasons:["USER_MEDIA"],justification:"Locally inspect the selected tab video and adjust that tab audio volume."});
+    streamId=await chrome.tabCapture.getMediaStreamId({targetTabId:t.id});
+    await chrome.storage.session.set({[RUN]:session});
+    await sendOffscreen("START",{token,streamId,profile:cfg.profile,settings:cfg.settings});
+    await chrome.action.setBadgeText({text:"ON"});
+    await chrome.action.setTitle({title:"Adbreak Mute: monitoring"});
+    await chrome.action.setBadgeBackgroundColor({color:"#166534"});
+  }catch(error){await clearRun();throw Error("Could not start tab capture: "+error.message);}
+  return {status:"Monitoring selected tab."};
+}
+async function toggle(t){const r=await running();return r&&r.tabId===t?.id?clearRun():start(t);}
+async function calibrate(t){
+  if(!origin(t)||!t?.active)throw Error("Select an authorized HTTP(S) video tab.");
+  if(await running())await clearRun();
+  const beforeEpoch=epoch;
+  const before=await geometry(t.id);
+  const live=await tab(t.id);
+  if(!live?.active||origin(live)!==origin(t)||epoch!==beforeEpoch)throw Error("Tab changed before capture. Try again.");
+  const dataUrl=await chrome.tabs.captureVisibleTab(t.windowId,{format:"jpeg",quality:90});
+  const after=await tab(t.id),afterGeometry=await geometry(t.id);
+  if(!after?.active||after.windowId!==t.windowId||origin(after)!==origin(t)||epoch!==beforeEpoch)throw Error("Tab changed during capture. Try again.");
+  if(before&&afterGeometry&&(before.fullscreen!==afterGeometry.fullscreen||Math.abs(before.aspect/afterGeometry.aspect-1)>.01||JSON.stringify(before.bounds)!==JSON.stringify(afterGeometry.bounds)))throw Error("Video layout changed during capture. Try again.");
+  if(!dataUrl?.startsWith("data:image/jpeg;base64,"))throw Error("Invalid screenshot.");
+  // Temporary, trusted extension-only session data. Never persisted or transmitted.
+  await chrome.storage.session.set({[DRAFT]:{dataUrl,geometry:before,createdAt:Date.now()}});
+  const editor=await chrome.tabs.create({url:OPTIONS});
+  const draft=(await chrome.storage.session.get(DRAFT))[DRAFT];
+  await chrome.storage.session.set({[DRAFT]:{...draft,editorId:editor.id}});
+  return {status:"Calibration frame captured."};
+}
+async function toggleOverride(){const r=await running();if(!r)throw Error("Monitoring is not running.");
+  r.override=!r.override;await sendOffscreen("OVERRIDE",{token:r.token,override:r.override});await chrome.storage.session.set({[RUN]:r});
+  return {status:r.override?"Manual override: normal volume.":"Automatic audio control resumed."};}
+async function state(){
+  const cfg=await config(),r=await running();let telemetry=null;
+  if(r){try{telemetry=(await sendOffscreen("STATE",{token:r.token})).state;}catch{await clearRun("Media session ended.");}}
+  return {...cfg,monitoring:!!r&&!!telemetry,telemetry,override:!!r?.override};
+}
+async function handle(message,sender){
+  switch(message.type){
+    case "STATE":return state();
+    case "CALIBRATE":return calibrate(await activeTab());
+    case "TOGGLE":return toggle(await activeTab());
+    case "STOP":return clearRun();
+    case "OVERRIDE":return toggleOverride();
+    case "SAVE_SETTINGS":{
+      const cfg=await config();cfg.settings=C.settings(message.settings);
+      await chrome.storage.local.set({[LOCAL]:cfg});const r=await running();
+      if(r)await sendOffscreen("SETTINGS",{token:r.token,settings:cfg.settings});return state();
+    }
+    case "GET_DRAFT":{
+      const draft=(await chrome.storage.session.get(DRAFT))[DRAFT];
+      if(!draft||draft.editorId!==sender.tab?.id||Date.now()-draft.createdAt>15*60*1000)throw Error("Calibration expired. Capture a new frame.");
+      return {draft};
+    }
+    case "SAVE_PROFILE":{
+      const draft=(await chrome.storage.session.get(DRAFT))[DRAFT];
+      if(!draft||draft.editorId!==sender.tab?.id||Date.now()-draft.createdAt>15*60*1000||!C.validateProfile(message.profile))throw Error("Invalid or expired calibration.");
+      const cfg=await config();cfg.profile=message.profile;await chrome.storage.local.set({[LOCAL]:cfg});
+      await chrome.storage.session.remove(DRAFT);return {status:"Logo saved. Return to the stream and start monitoring."};
+    }
+    case "CANCEL_DRAFT":{const draft=(await chrome.storage.session.get(DRAFT))[DRAFT];if(draft?.editorId===sender.tab?.id)await chrome.storage.session.remove(DRAFT);return {};}
+    default:throw Error("Unknown request.");
+  }
+}
+chrome.runtime.onMessage.addListener((message,sender,respond)=>{
+  if(sender.id!==chrome.runtime.id||message?.target!=="background")return false;
+  const popup=new Set(["STATE","CALIBRATE","TOGGLE","STOP","OVERRIDE","SAVE_SETTINGS"]);
+  const options=new Set(["GET_DRAFT","SAVE_PROFILE","CANCEL_DRAFT"]);
+  const offscreen=new Set(["GEOMETRY","ENDED"]);
+  const authorized=sender.url===POPUP&&popup.has(message.type)||sender.url===OPTIONS&&options.has(message.type)||sender.url===OFFSCREEN&&offscreen.has(message.type);
+  if(!authorized)return false;
+  const reply=async()=>{
+    if(message.type==="GEOMETRY"){
+      const r=await running();if(!r||r.token!==message.token)return {ended:true};
+      const t=await tab(r.tabId);
+      if(!t||origin(t)!==r.origin||t.mutedInfo?.muted||t.status==="loading")return {ended:true};
+      const g=await geometry(r.tabId);const again=await tab(r.tabId);
+      if(!again||origin(again)!==r.origin||again.status==="loading"||again.mutedInfo?.muted)return {ended:true};
+      return {geometry:g};
+    }
+    if(message.type==="ENDED"){return serialize(async()=>{const r=await running();if(r?.token===message.token)await clearRun();return {};});}
+    return serialize(()=>handle(message,sender));
   };
-}
-
-function isValidTemplate(template) {
-  if (!template || typeof template !== "object") {
-    return false;
-  }
-
-  if (typeof template.label !== "string" || !template.label) {
-    return false;
-  }
-
-  if (!Array.isArray(template.segments) || !template.segments.length) {
-    return false;
-  }
-
-  return template.segments.every((segment) => {
-    if (!segment || typeof segment !== "object") {
-      return false;
-    }
-
-    if (!Array.isArray(segment.data) || !segment.data.length) {
-      return false;
-    }
-
-    return Number.isFinite(Number(segment.width)) && Number.isFinite(Number(segment.height));
-  });
-}
-
-async function getStoredState() {
-  const stored = await chrome.storage.local.get(STORAGE_KEY);
-  return withDefaults(stored[STORAGE_KEY]);
-}
-
-async function setStoredState(nextState) {
-  const normalized = withDefaults(nextState);
-  await chrome.storage.local.set({ [STORAGE_KEY]: normalized });
-  return normalized;
-}
-
-async function initializeState() {
-  const current = await getStoredState();
-  await setStoredState(current);
-}
-
-async function getTabSafe(tabId) {
-  if (!Number.isInteger(tabId)) {
-    return null;
-  }
-
-  try {
-    return await chrome.tabs.get(tabId);
-  } catch {
-    return null;
-  }
-}
-
-async function getActiveTabCurrentWindow() {
-  const lastFocusedTabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-
-  if (lastFocusedTabs[0]) {
-    return lastFocusedTabs[0];
-  }
-
-  const currentWindowTabs = await chrome.tabs.query({ active: true, currentWindow: true });
-  return currentWindowTabs[0] || null;
-}
-
-function buildCaptureFailureMessage(error) {
-  const reason = error?.message || "Unknown capture error.";
-  return `Frame capture failed (${reason}). Some streams block screenshots or return blank frames.`;
-}
-
-function appendDebug(state, message) {
-  const next = withDefaults(state);
-  const stamp = new Date().toLocaleTimeString("en-US", {
-    hour12: false,
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-  const line = `${stamp} ${message}`;
-  next.runtime.debugLog = [line, ...next.runtime.debugLog].slice(0, 12);
-  return next;
-}
-
-async function clearMonitorAlarm() {
-  await chrome.alarms.clear(MONITOR_ALARM);
-}
-
-async function scheduleNextMonitorTick(delayMs = SAMPLE_INTERVAL_MS) {
-  await chrome.alarms.create(MONITOR_ALARM, {
-    when: Date.now() + Math.max(150, delayMs),
-  });
-}
-
-function delay(ms) {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-function normalizeRegionPixels(region, width, height) {
-  const x = Math.min(0.99, Math.max(0, Number(region.x)));
-  const y = Math.min(0.99, Math.max(0, Number(region.y)));
-  const w = Math.min(1 - x, Math.max(0.01, Number(region.w)));
-  const h = Math.min(1 - y, Math.max(0.01, Number(region.h)));
-
-  const px = Math.max(0, Math.min(width - 1, Math.floor(x * width)));
-  const py = Math.max(0, Math.min(height - 1, Math.floor(y * height)));
-  const pw = Math.max(8, Math.min(width - px, Math.ceil(w * width)));
-  const ph = Math.max(8, Math.min(height - py, Math.ceil(h * height)));
-
-  return { x: px, y: py, w: pw, h: ph };
-}
-
-function detectBlankFrame(imageData) {
-  const { data } = imageData;
-
-  if (!data.length) {
-    return { isBlank: true };
-  }
-
-  let sum = 0;
-  let sumSq = 0;
-  let maxLuma = 0;
-  let nearBlack = 0;
-
-  for (let i = 0; i < data.length; i += 4) {
-    const luma = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
-    sum += luma;
-    sumSq += luma * luma;
-    if (luma > maxLuma) {
-      maxLuma = luma;
-    }
-    if (luma < 12) {
-      nearBlack += 1;
-    }
-  }
-
-  const pixelCount = data.length / 4;
-  const meanLuma = sum / pixelCount;
-  const variance = Math.max(0, sumSq / pixelCount - meanLuma * meanLuma);
-  const stdDev = Math.sqrt(variance);
-  const nearBlackRatio = nearBlack / pixelCount;
-
-  return {
-    isBlank: nearBlackRatio > 0.98 && maxLuma < 24 && stdDev < 6,
-  };
-}
-
-async function loadImageBitmapFromDataUrl(dataUrl) {
-  if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image")) {
-    throw new Error("Invalid image payload.");
-  }
-
-  const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
-  if (!match) throw new Error("Unexpected screenshot format.");
-  const bytes = Uint8Array.from(atob(match[1]), (character) => character.charCodeAt(0));
-  return createImageBitmap(new Blob([bytes], { type: "image/png" }));
-}
-
-function createCanvas(width, height) {
-  return new OffscreenCanvas(width, height);
-}
-
-function toGrayscaleEdges(imageData) {
-  const { data, width, height } = imageData;
-  const gray = new Array(width * height).fill(0);
-
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const offset = (y * width + x) * 4;
-      gray[y * width + x] = 0.299 * data[offset] + 0.587 * data[offset + 1] + 0.114 * data[offset + 2];
-    }
-  }
-
-  const edges = new Array(width * height).fill(0);
-
-  for (let y = 1; y < height - 1; y += 1) {
-    for (let x = 1; x < width - 1; x += 1) {
-      const left = gray[y * width + (x - 1)];
-      const right = gray[y * width + (x + 1)];
-      const up = gray[(y - 1) * width + x];
-      const down = gray[(y + 1) * width + x];
-      const dx = right - left;
-      const dy = down - up;
-      edges[y * width + x] = Math.min(255, Math.sqrt(dx * dx + dy * dy));
-    }
-  }
-
-  const max = edges.reduce((current, value) => Math.max(current, value), 0) || 1;
-  return edges.map((value) => Number((value / max).toFixed(4)));
-}
-
-function rgbToHsl(r, g, b) {
-  const rn = r / 255;
-  const gn = g / 255;
-  const bn = b / 255;
-  const max = Math.max(rn, gn, bn);
-  const min = Math.min(rn, gn, bn);
-  const lightness = (max + min) / 2;
-
-  if (max === min) {
-    return { saturation: 0, lightness };
-  }
-
-  const delta = max - min;
-  const saturation = lightness > 0.5 ? delta / (2 - max - min) : delta / (max + min);
-  return { saturation, lightness };
-}
-
-function computeSegmentStats(imageData) {
-  const { data } = imageData;
-  const pixelCount = data.length / 4 || 1;
-  let whitePixels = 0;
-  let colorPixels = 0;
-  let edgeSourcePixels = 0;
-
-  for (let offset = 0; offset < data.length; offset += 4) {
-    const r = data[offset];
-    const g = data[offset + 1];
-    const b = data[offset + 2];
-    const maxChannel = Math.max(r, g, b);
-    const minChannel = Math.min(r, g, b);
-    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-    const { saturation } = rgbToHsl(r, g, b);
-
-    if (luma > 170 && saturation < 0.25 && maxChannel - minChannel < 55) {
-      whitePixels += 1;
-    }
-
-    if (saturation > 0.28 && luma > 35 && luma < 220) {
-      colorPixels += 1;
-    }
-
-    if (luma > 145 || saturation > 0.25) {
-      edgeSourcePixels += 1;
-    }
-  }
-
-  return {
-    whiteRatio: Number((whitePixels / pixelCount).toFixed(4)),
-    colorRatio: Number((colorPixels / pixelCount).toFixed(4)),
-    edgeSourceRatio: Number((edgeSourcePixels / pixelCount).toFixed(4)),
-  };
-}
-
-function extractSegment(sourceCanvas, region, segmentDef, width = 32, height = 32) {
-  const segmentCanvas = createCanvas(width, height);
-  const segmentContext = segmentCanvas.getContext("2d", { willReadFrequently: true });
-
-  const sx = region.x + Math.floor(region.w * segmentDef.x);
-  const sy = region.y + Math.floor(region.h * segmentDef.y);
-  const sw = Math.max(4, Math.floor(region.w * segmentDef.w));
-  const sh = Math.max(4, Math.floor(region.h * segmentDef.h));
-
-  segmentContext.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, width, height);
-  return segmentContext.getImageData(0, 0, width, height);
-}
-
-function compareArrays(a, b) {
-  const length = Math.min(a.length, b.length);
-
-  if (!length) {
-    return 1;
-  }
-
-  let totalDiff = 0;
-  let totalEnergy = 0;
-
-  for (let index = 0; index < length; index += 1) {
-    totalDiff += Math.abs(a[index] - b[index]);
-    totalEnergy += Math.max(a[index], b[index]);
-  }
-
-  if (totalEnergy < 0.0001) {
-    return 1;
-  }
-
-  return 1 - totalDiff / totalEnergy;
-}
-
-function buildTemplateSegments(sourceCanvas, region) {
-  return SEGMENT_DEFS.map((segmentDef) => {
-    const imageData = extractSegment(sourceCanvas, region, segmentDef);
-    const stats = computeSegmentStats(imageData);
-    return {
-      name: segmentDef.name,
-      width: imageData.width,
-      height: imageData.height,
-      data: toGrayscaleEdges(imageData),
-      whiteRatio: stats.whiteRatio,
-      colorRatio: stats.colorRatio,
-      edgeSourceRatio: stats.edgeSourceRatio,
-    };
-  });
-}
-
-function summarizeTemplateProfile(segments) {
-  const whiteAverage = segments.reduce((sum, segment) => sum + segment.whiteRatio, 0) / segments.length;
-  const colorAverage = segments.reduce((sum, segment) => sum + segment.colorRatio, 0) / segments.length;
-
-  return {
-    dominantInk: whiteAverage >= colorAverage ? "white" : "color",
-    whiteAverage: Number(whiteAverage.toFixed(4)),
-    colorAverage: Number(colorAverage.toFixed(4)),
-  };
-}
-
-async function buildTemplateFromDataUrl({ dataUrl, label }) {
-  const image = await loadImageBitmapFromDataUrl(dataUrl);
-  const width = image.width;
-  const height = image.height;
-
-  if (!width || !height) {
-    throw new Error("Captured frame has invalid dimensions.");
-  }
-
-  const sourceCanvas = createCanvas(width, height);
-  const sourceContext = sourceCanvas.getContext("2d", { willReadFrequently: true });
-  sourceContext.drawImage(image, 0, 0, width, height);
-
-  const region = normalizeRegionPixels(SEARCH_REGION, width, height);
-  const regionImageData = sourceContext.getImageData(region.x, region.y, region.w, region.h);
-  const blank = detectBlankFrame(regionImageData);
-
-  if (blank.isBlank) {
-    throw new Error("The captured top-left region looks blank. Try again while the stream is visible.");
-  }
-
-  const segments = buildTemplateSegments(sourceCanvas, region);
-
-  return {
-    label,
-    region: SEARCH_REGION,
-    segments,
-    profile: summarizeTemplateProfile(segments),
-  };
-}
-
-function clamp01(value) {
-  return Math.max(0, Math.min(1, value));
-}
-
-function scoreRatio(currentValue, templateValue) {
-  const baseline = Math.max(templateValue, 0.02);
-  return clamp01(1 - Math.abs(currentValue - templateValue) / baseline);
-}
-
-async function matchFrameAgainstTemplates({ dataUrl, templates }) {
-  if (!Array.isArray(templates) || !templates.length) {
-    throw new Error("No templates provided.");
-  }
-
-  const image = await loadImageBitmapFromDataUrl(dataUrl);
-  const width = image.width;
-  const height = image.height;
-
-  if (!width || !height) {
-    throw new Error("Captured frame has invalid dimensions.");
-  }
-
-  const sourceCanvas = createCanvas(width, height);
-  const sourceContext = sourceCanvas.getContext("2d", { willReadFrequently: true });
-  sourceContext.drawImage(image, 0, 0, width, height);
-
-  const region = normalizeRegionPixels(SEARCH_REGION, width, height);
-  const regionImageData = sourceContext.getImageData(region.x, region.y, region.w, region.h);
-  const blank = detectBlankFrame(regionImageData);
-
-  if (blank.isBlank) {
-    return {
-      isBlank: true,
-      logoPresent: false,
-      matchLabel: "Unknown",
-      matchScore: 0,
-    };
-  }
-
-  const currentSegments = buildTemplateSegments(sourceCanvas, region);
-  let bestTemplate = null;
-  let bestScore = -Infinity;
-  let bestInkScore = 0;
-  let bestCurrentInk = 0;
-  let bestTemplateInk = 0;
-
-  for (const template of templates) {
-    let scoreSum = 0;
-    let count = 0;
-    let currentInkAverage = 0;
-    let templateInkAverage = 0;
-    let inkScoreSum = 0;
-
-    for (const templateSegment of template.segments) {
-      const currentSegment = currentSegments.find((segment) => segment.name === templateSegment.name);
-
-      if (!currentSegment) {
-        continue;
-      }
-
-      const edgeScore = compareArrays(currentSegment.data, templateSegment.data);
-      const useWhiteInk = (template.profile?.dominantInk || "white") === "white";
-      const currentInkRatio = useWhiteInk ? currentSegment.whiteRatio : currentSegment.colorRatio;
-      const templateInkRatio = useWhiteInk ? templateSegment.whiteRatio : templateSegment.colorRatio;
-      const inkScore = scoreRatio(currentInkRatio, templateInkRatio);
-      const edgeSourceScore = scoreRatio(currentSegment.edgeSourceRatio, templateSegment.edgeSourceRatio);
-      const segmentScore = inkScore * 0.6 + edgeScore * 0.25 + edgeSourceScore * 0.15;
-
-      scoreSum += segmentScore;
-      inkScoreSum += inkScore;
-      currentInkAverage += currentInkRatio;
-      templateInkAverage += templateInkRatio;
-      count += 1;
-    }
-
-    const rawScore = count ? scoreSum / count : 0;
-    const avgInkScore = count ? inkScoreSum / count : 0;
-    const avgCurrentInk = count ? currentInkAverage / count : 0;
-    const avgTemplateInk = count ? templateInkAverage / count : 0;
-    const inkPresenceFloor = avgTemplateInk > 0.03 ? avgTemplateInk * 0.35 : 0.015;
-    const score = avgCurrentInk < inkPresenceFloor ? rawScore * 0.35 : rawScore;
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestTemplate = template;
-      bestInkScore = avgInkScore;
-      bestCurrentInk = avgCurrentInk;
-      bestTemplateInk = avgTemplateInk;
-    }
-  }
-
-  const inkPresenceThreshold = Math.max(bestTemplateInk * 0.42, 0.018);
-  const likelyStaticLogoInk = bestCurrentInk >= inkPresenceThreshold && bestInkScore >= 0.58;
-  const logoPresent = bestScore >= MATCH_THRESHOLD || (bestScore >= SOFT_MATCH_THRESHOLD && likelyStaticLogoInk);
-
-  return {
-    isBlank: false,
-    logoPresent,
-    matchLabel: bestTemplate?.label || "Unknown",
-    matchScore: bestScore,
-    inkScore: bestInkScore,
-    currentInk: bestCurrentInk,
-    templateInk: bestTemplateInk,
-    likelyStaticLogoInk,
-  };
-}
-
-async function stopMonitoring(state, reason) {
-  const next = withDefaults(state);
-
-  await clearMonitorAlarm();
-
-  if (next.runtime.autoMuted && Number.isInteger(next.monitoredTabId)) {
-    const tab = await getTabSafe(next.monitoredTabId);
-
-    if (tab?.mutedInfo?.muted && tab.mutedInfo.reason === "extension" && tab.mutedInfo.extensionId === chrome.runtime.id) {
-      try {
-        const updated = await chrome.tabs.update(tab.id, { muted: false });
-        next.runtime.muted = Boolean(updated.mutedInfo?.muted);
-        next.runtime.mutedReason = updated.mutedInfo?.reason ?? null;
-      } catch (error) {
-        next.runtime.lastError = `Failed to restore tab mute state: ${error?.message || "Unknown error."}`;
-      }
-    }
-  }
-
-  next.monitoring = false;
-  next.monitoredTabId = null;
-  next.monitoredWindowId = null;
-  next.monitoredOrigin = null;
-  next.runtime.autoMuted = false;
-  next.runtime.matchLabel = "Unknown";
-  next.runtime.matchScore = null;
-  next.runtime.consecutivePresent = 0;
-  next.runtime.consecutiveAbsent = 0;
-  next.runtime.lastLogoSeenAt = null;
-  next.runtime.lastDecision = reason;
-  next.runtime.statusMessage = reason;
-
-  return withDefaults(next);
-}
-
-async function buildPopupState(preloadedState = null) {
-  const state = preloadedState ? withDefaults(preloadedState) : await getStoredState();
-  const [currentTab, monitoredTab] = await Promise.all([
-    getActiveTabCurrentWindow(),
-    getTabSafe(state.monitoredTabId),
-  ]);
-
-  return {
-    enabled: state.enabled,
-    monitoring: state.monitoring,
-    currentTabId: currentTab?.id ?? null,
-    currentWindowId: currentTab?.windowId ?? null,
-    monitoredTabId: monitoredTab?.id ?? state.monitoredTabId,
-    monitoredWindowId: monitoredTab?.windowId ?? state.monitoredWindowId,
-    monitoredTabTitle: monitoredTab?.title ?? null,
-    isCurrentTabMonitored: Boolean(currentTab?.id && monitoredTab?.id && currentTab.id === monitoredTab.id),
-    hasIplTemplate: Boolean(state.templates.ipl),
-    hasTeamTemplate: Boolean(state.templates.team),
-    matchLabel: state.runtime.matchLabel,
-    matchScore: state.runtime.matchScore,
-    lastDecision: state.runtime.lastDecision,
-    statusMessage: state.runtime.statusMessage,
-    lastError: state.runtime.lastError,
-    muted: monitoredTab ? Boolean(monitoredTab.mutedInfo?.muted) : state.runtime.muted,
-    mutedReason: monitoredTab?.mutedInfo?.reason ?? state.runtime.mutedReason,
-    autoMuted: state.runtime.autoMuted,
-    lastCaptureAt: state.runtime.lastCaptureAt,
-    debugLog: state.runtime.debugLog,
-    consecutivePresent: state.runtime.consecutivePresent,
-    consecutiveAbsent: state.runtime.consecutiveAbsent,
-    lastLogoSeenAt: state.runtime.lastLogoSeenAt,
-  };
-}
-
-function webOrigin(tab) {
-  try {
-    const url = new URL(tab?.url);
-    return ["https:", "http:"].includes(url.protocol) ? url.origin : null;
-  } catch {
-    return null;
-  }
-}
-
-// captureVisibleTab is window-scoped. Fail closed if the selected tab is not
-// active or its permission/origin changed; discard frames across tab changes.
-async function captureVisibleFromTab(tab, expectedOrigin = webOrigin(tab)) {
-  const epoch = captureEpoch;
-  const liveTab = await getTabSafe(tab.id);
-  if (!expectedOrigin || !liveTab?.active || webOrigin(liveTab) !== expectedOrigin) {
-    throw new Error("Selected web tab is no longer active or authorized.");
-  }
-  const windowId = liveTab.windowId;
-  const activeTabs = await chrome.tabs.query({ active: true, windowId });
-  if (activeTabs[0]?.id !== tab.id || captureEpoch !== epoch) {
-    throw new Error("Selected tab changed before capture.");
-  }
-  const dataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: "png" });
-  const after = await getTabSafe(tab.id);
-  const afterActive = await chrome.tabs.query({ active: true, windowId });
-  if (captureEpoch !== epoch || !after?.active || after.windowId !== windowId ||
-      webOrigin(after) !== expectedOrigin || afterActive[0]?.id !== tab.id) {
-    throw new Error("Selected tab changed during capture; frame discarded.");
-  }
-  if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/png;base64,")) {
-    throw new Error("Capture returned an invalid frame.");
-  }
-  return { dataUrl, tabId: tab.id, windowId, origin: expectedOrigin };
-}
-
-async function captureTemplate(kind) {
-  const activeTab = await getActiveTabCurrentWindow();
-
-  if (!activeTab?.id) {
-    throw new Error("No active tab found in the current window.");
-  }
-
-  let state = await getStoredState();
-  if (!state.enabled || !webOrigin(activeTab)) throw new Error("Select an authorized HTTP(S) stream tab.");
-  if (state.monitoring) state = await stopMonitoring(state, "Monitoring stopped for calibration.");
-  state = appendDebug(
-    state,
-    `Capture requested for ${kind === "ipl" ? "IPL" : "team"} logo.`,
-  );
-  await setStoredState(state);
-
-  const capture = await captureVisibleFromTab(activeTab);
-  state = await getStoredState();
-  state = appendDebug(
-    state,
-    "Screenshot captured from selected tab.",
-  );
-  await setStoredState(state);
-
-  state = appendDebug(
-    state,
-    "Processing screenshot locally for template build.",
-  );
-  await setStoredState(state);
-
-  let template;
-
-  try {
-    template = {
-      template: await buildTemplateFromDataUrl({
-        dataUrl: capture.dataUrl,
-        label: kind === "ipl" ? "IPL logo" : "Home team logo",
-      }),
-    };
-  } catch (error) {
-    state = await getStoredState();
-      state.runtime.lastError = error?.message || "Offscreen template build failed.";
-      state.runtime.statusMessage = state.runtime.lastError;
-      state.runtime.lastDecision = "Capture failed before template save.";
-    state = appendDebug(state, `Template build failed: ${state.runtime.lastError}`);
-    await setStoredState(state);
-    throw error;
-  }
-
-  state = await getStoredState();
-  state.templates[kind] = template.template;
-  state.runtime.lastError = null;
-  state.runtime.lastDecision = `${template.template.label} captured from current tab.`;
-  state.runtime.statusMessage = `${template.template.label} saved. ${
-    state.templates.ipl ? "You can start monitoring." : "Capture the IPL logo first."
-  }`;
-  state = appendDebug(
-    state,
-    `${template.template.label} saved with ${template.template.segments.length} matching segments.`,
-  );
-  state = await setStoredState(state);
-
-  return {
-    state: await buildPopupState(state),
-  };
-}
-
-async function runMonitorTick() {
-  if (monitorTickRunning) {
-    await scheduleNextMonitorTick();
-    return;
-  }
-
-  monitorTickRunning = true;
-
-  try {
-    let state = await getStoredState();
-
-    if (!state.enabled || !state.monitoring) {
-      await clearMonitorAlarm();
-      return;
-    }
-
-    const monitoredTab = await getTabSafe(state.monitoredTabId);
-
-    if (!monitoredTab) {
-      state = await stopMonitoring(state, "Monitored tab is no longer available.");
-      state.monitoredTabId = null;
-      state.monitoredWindowId = null;
-      await setStoredState(state);
-      return;
-    }
-
-    if (!state.monitoredOrigin || webOrigin(monitoredTab) !== state.monitoredOrigin) {
-      state = await stopMonitoring(state, "Monitoring stopped: selected website or permission changed.");
-      await setStoredState(state);
-      return;
-    }
-    if (!monitoredTab.active) {
-      state.runtime.consecutivePresent = 0;
-      state.runtime.consecutiveAbsent = 0;
-      state.runtime.lastLogoSeenAt = null;
-      state.runtime.statusMessage = "Paused: select the monitored tab to resume.";
-      await setStoredState(state);
-      await scheduleNextMonitorTick();
-      return;
-    }
-    state.runtime.muted = Boolean(monitoredTab.mutedInfo?.muted);
-    state.runtime.mutedReason = monitoredTab.mutedInfo?.reason ?? null;
-
-    if (!state.templates.ipl) {
-      state = await stopMonitoring(state, "Capture the IPL logo before monitoring.");
-      state = appendDebug(state, "Monitoring blocked because no IPL template is saved.");
-      await setStoredState(state);
-      return;
-    }
-
-    let dataUrl;
-    const sampleEpoch = captureEpoch;
-
-    try {
-      dataUrl = (await captureVisibleFromTab(monitoredTab, state.monitoredOrigin)).dataUrl;
-    } catch (error) {
-      const message = buildCaptureFailureMessage(error);
-      state.runtime.lastError = message;
-      state.runtime.statusMessage = message;
-      state.runtime.lastDecision = "Capture failed; mute state unchanged.";
-      state.runtime.consecutivePresent = 0;
-      state.runtime.consecutiveAbsent = 0;
-      state.runtime.lastLogoSeenAt = null;
-      state = appendDebug(state, message);
-      await setStoredState(state);
-      await scheduleNextMonitorTick();
-      return;
-    }
-
-    const templates = [state.templates.ipl, state.templates.team].filter(Boolean);
-
-    let matchResult;
-
-    try {
-      state = appendDebug(state, "Processing monitor sample in service worker matcher.");
-      await setStoredState(state);
-      matchResult = await matchFrameAgainstTemplates({
-        dataUrl,
-        templates,
-      });
-    } catch (error) {
-      const message = `Image processing failed (${error?.message || "unknown"}).`;
-      state.runtime.lastError = message;
-      state.runtime.statusMessage = message;
-      state.runtime.lastDecision = "Frame processing failed; mute state unchanged.";
-      state.runtime.consecutivePresent = 0;
-      state.runtime.consecutiveAbsent = 0;
-      state.runtime.lastLogoSeenAt = null;
-      state = appendDebug(state, message);
-      await setStoredState(state);
-      await scheduleNextMonitorTick();
-      return;
-    }
-
-    const currentTab = await getTabSafe(monitoredTab.id);
-    if (captureEpoch !== sampleEpoch || !currentTab?.active || webOrigin(currentTab) !== state.monitoredOrigin) {
-      state.runtime.consecutivePresent = 0;
-      state.runtime.consecutiveAbsent = 0;
-      state.runtime.lastLogoSeenAt = null;
-      state.runtime.statusMessage = "Frame discarded: selected tab changed.";
-      await setStoredState(state);
-      await scheduleNextMonitorTick();
-      return;
-    }
-    state.runtime.muted = Boolean(currentTab.mutedInfo?.muted);
-    state.runtime.mutedReason = currentTab.mutedInfo?.reason ?? null;
-    state.runtime.lastCaptureAt = Date.now();
-    state.runtime.matchLabel = matchResult.matchLabel;
-    state.runtime.matchScore = matchResult.matchScore;
-
-    if (matchResult.isBlank) {
-      const message = "Captured frame looks blank or blocked. The streaming site may be protecting video frames.";
-      state.runtime.lastError = message;
-      state.runtime.statusMessage = message;
-      state.runtime.lastDecision = "Blank frame detected; mute state unchanged.";
-      state.runtime.consecutivePresent = 0;
-      state.runtime.consecutiveAbsent = 0;
-      state.runtime.lastLogoSeenAt = null;
-      state = appendDebug(state, message);
-      await setStoredState(state);
-      await scheduleNextMonitorTick();
-      return;
-    }
-
-    state.runtime.lastError = null;
-
-    const now = Date.now();
-    const withinTransitionGrace =
-      matchResult.likelyStaticLogoInk &&
-      Number.isFinite(state.runtime.lastLogoSeenAt) &&
-      now - state.runtime.lastLogoSeenAt <= LOGO_TRANSITION_GRACE_MS;
-    const logoEffectivelyPresent = matchResult.logoPresent || withinTransitionGrace;
-
-    if (logoEffectivelyPresent) {
-      state.runtime.consecutivePresent += 1;
-      state.runtime.consecutiveAbsent = 0;
-      state.runtime.lastLogoSeenAt = now;
-
-      if (
-        state.runtime.consecutivePresent >= PRESENT_SAMPLES_TO_UNMUTE &&
-        state.runtime.autoMuted &&
-        state.runtime.muted &&
-        state.runtime.mutedReason === "extension" &&
-        currentTab.mutedInfo?.extensionId === chrome.runtime.id
-      ) {
-        const updated = await chrome.tabs.update(monitoredTab.id, { muted: false });
-        state.runtime.autoMuted = false;
-        state.runtime.muted = Boolean(updated.mutedInfo?.muted);
-        state.runtime.mutedReason = updated.mutedInfo?.reason ?? null;
-        state.runtime.lastDecision = withinTransitionGrace
-          ? `${matchResult.matchLabel} transition grace detected; tab auto-unmuted.`
-          : `${matchResult.matchLabel} detected consistently; tab auto-unmuted.`;
-      } else {
-        state.runtime.lastDecision = withinTransitionGrace
-          ? `${matchResult.matchLabel} transition grace active; tab kept unmuted.`
-          : `${matchResult.matchLabel} detected (${state.runtime.consecutivePresent}/${PRESENT_SAMPLES_TO_UNMUTE}); tab kept unmuted.`;
-      }
-    } else {
-      state.runtime.consecutiveAbsent += 1;
-      state.runtime.consecutivePresent = 0;
-
-      if (state.runtime.consecutiveAbsent >= ABSENT_SAMPLES_TO_MUTE && !state.runtime.muted) {
-        const updated = await chrome.tabs.update(monitoredTab.id, { muted: true });
-        state.runtime.autoMuted = true;
-        state.runtime.muted = Boolean(updated.mutedInfo?.muted);
-        state.runtime.mutedReason = updated.mutedInfo?.reason ?? null;
-        state.runtime.lastDecision = "No saved logo detected consistently; tab auto-muted.";
-      } else if (state.runtime.mutedReason === "user") {
-        state.runtime.autoMuted = false;
-        state.runtime.lastDecision = "No saved logo detected; tab already muted by user.";
-      } else {
-        state.runtime.lastDecision = `No saved logo detected (${state.runtime.consecutiveAbsent}/${ABSENT_SAMPLES_TO_MUTE}); mute unchanged.`;
-      }
-    }
-
-    const scoreText = Number.isFinite(state.runtime.matchScore)
-      ? `match score ${state.runtime.matchScore.toFixed(3)}`
-      : "match score unavailable";
-    const inkText =
-      Number.isFinite(matchResult.inkScore) &&
-      Number.isFinite(matchResult.currentInk) &&
-      Number.isFinite(matchResult.templateInk)
-        ? `ink ${matchResult.inkScore.toFixed(3)} (${matchResult.currentInk.toFixed(3)}/${matchResult.templateInk.toFixed(3)})`
-        : "ink unavailable";
-    state.runtime.statusMessage = matchResult.logoPresent
-      ? `${matchResult.matchLabel} found in top-left region; ${scoreText}; ${inkText}.`
-      : withinTransitionGrace
-        ? `${matchResult.matchLabel} transition grace active; ${scoreText}; ${inkText}.`
-        : `No saved logo found in top-left region; ${scoreText}; ${inkText}.`;
-    state = appendDebug(
-      state,
-      `Monitor sample result: ${logoEffectivelyPresent ? "present" : "absent"} (${matchResult.matchLabel}, ${scoreText}, ${inkText}, static-ink ${matchResult.likelyStaticLogoInk ? "yes" : "no"}, grace ${withinTransitionGrace ? "yes" : "no"}).`,
-    );
-
-    await setStoredState(state);
-
-    if (state.enabled && state.monitoring) {
-      await scheduleNextMonitorTick();
-    }
-  } finally {
-    monitorTickRunning = false;
-  }
-}
-
-async function handleMessage(message) {
-  switch (message.type) {
-    case MESSAGE_TYPES.GET_STATE: {
-      return { state: await buildPopupState() };
-    }
-
-    case MESSAGE_TYPES.SET_ENABLED: {
-      let state = await getStoredState();
-      state.enabled = Boolean(message.enabled);
-
-      if (!state.enabled && state.monitoring) {
-        state = await stopMonitoring(state, "Monitoring stopped because extension was disabled.");
-      }
-
-      if (state.enabled && !state.monitoring) {
-        state.runtime.lastError = null;
-        state.runtime.lastDecision = "Extension enabled.";
-        state.runtime.statusMessage = "Capture the IPL logo, then start monitoring.";
-      }
-
-      state = appendDebug(state, `Extension ${state.enabled ? "enabled" : "disabled"}.`);
-      state = await setStoredState(state);
-      return { state: await buildPopupState(state) };
-    }
-
-    case MESSAGE_TYPES.CAPTURE_IPL_TEMPLATE:
-      return captureTemplate("ipl");
-
-    case MESSAGE_TYPES.CAPTURE_TEAM_TEMPLATE:
-      return captureTemplate("team");
-
-    case MESSAGE_TYPES.CLEAR_TEMPLATES: {
-      let state = await getStoredState();
-      state.templates = { ipl: null, team: null };
-      state.runtime.lastError = null;
-      state.runtime.matchLabel = "Unknown";
-      state.runtime.matchScore = null;
-      state.runtime.consecutivePresent = 0;
-      state.runtime.consecutiveAbsent = 0;
-      state.runtime.lastLogoSeenAt = null;
-      state.runtime.lastDecision = "Saved logos cleared.";
-      state.runtime.statusMessage = "Capture the IPL logo again before monitoring.";
-      state = appendDebug(state, "Saved templates cleared.");
-
-      if (state.monitoring) {
-        state = await stopMonitoring(state, "Monitoring stopped because saved logos were cleared.");
-      }
-
-      state = await setStoredState(state);
-      return { state: await buildPopupState(state) };
-    }
-
-    case MESSAGE_TYPES.START_MONITORING_CURRENT_TAB: {
-      const tab = await getActiveTabCurrentWindow();
-
-      if (!tab?.id || !webOrigin(tab)) {
-        throw new Error("Select an authorized HTTP(S) stream tab.");
-      }
-
-      let state = await getStoredState();
-
-      if (!state.enabled) {
-        throw new Error("Enable the extension before starting monitoring.");
-      }
-
-      if (!state.templates.ipl) {
-        throw new Error("Capture the IPL logo before starting monitoring.");
-      }
-
-      if (state.monitoring) state = await stopMonitoring(state, "Switching monitored tab.");
-      state.monitoring = true;
-      state.monitoredTabId = tab.id;
-      state.monitoredWindowId = tab.windowId;
-      state.monitoredOrigin = webOrigin(tab);
-      state.runtime.lastError = null;
-      state.runtime.matchLabel = "Unknown";
-      state.runtime.matchScore = null;
-      state.runtime.consecutivePresent = 0;
-      state.runtime.consecutiveAbsent = 0;
-      state.runtime.lastLogoSeenAt = null;
-      state.runtime.lastDecision = "Monitoring started for current tab.";
-      state.runtime.statusMessage = "Monitoring active. Waiting for the next sample.";
-      state.runtime.autoMuted = false;
-      state.runtime.muted = Boolean(tab.mutedInfo?.muted);
-      state.runtime.mutedReason = tab.mutedInfo?.reason ?? null;
-      state.runtime.lastCaptureAt = null;
-      state = appendDebug(
-        state,
-        "Monitoring started on selected tab.",
-      );
-
-      await clearMonitorAlarm();
-      state = await setStoredState(state);
-      await scheduleNextMonitorTick(250);
-
-      return { state: await buildPopupState(state) };
-    }
-
-    case MESSAGE_TYPES.STOP_MONITORING: {
-      let state = await getStoredState();
-      state = await stopMonitoring(state, "Monitoring stopped by user.");
-      state = appendDebug(state, "Monitoring stopped by user.");
-      state = await setStoredState(state);
-      return { state: await buildPopupState(state) };
-    }
-
-    default:
-      throw new Error("Unknown message type.");
-  }
-}
-
-async function resetMonitoringSession() {
-  const state = await getStoredState();
-  const next = await stopMonitoring(state, "Start monitoring explicitly for this session.");
-  next.runtime.debugLog = [];
-  await setStoredState(next);
-}
-
-chrome.runtime.onInstalled.addListener(() => serialize(resetMonitoringSession));
-chrome.runtime.onStartup.addListener(() => serialize(resetMonitoringSession));
-
-chrome.tabs.onActivated.addListener(() => { captureEpoch += 1; });
-chrome.tabs.onUpdated.addListener((tabId, changes) => {
-  if (changes.url !== undefined || changes.status === "loading") {
-    captureEpoch += 1;
-    return serialize(async () => {
-      const state = await getStoredState();
-      if (state.monitoring && state.monitoredTabId === tabId) {
-        await setStoredState(await stopMonitoring(state, "Monitoring stopped: selected tab navigated."));
-      }
-    });
-  }
-});
-chrome.tabs.onRemoved.addListener((tabId) => {
-  captureEpoch += 1;
-  return serialize(async () => {
-    const state = await getStoredState();
-    if (state.monitoredTabId === tabId) {
-      await setStoredState(await stopMonitoring(state, "Monitored tab was closed."));
-    }
-  });
-});
-
-chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name !== MONITOR_ALARM) {
-    return;
-  }
-
-  serialize(async () => runMonitorTick().catch(async (error) => {
-    let state = await getStoredState();
-    state.runtime.lastError = `Monitoring failure: ${error?.message || "Unknown error."}`;
-    state.runtime.statusMessage = state.runtime.lastError;
-    state.runtime.lastDecision = "Monitoring encountered an error.";
-    state = appendDebug(state, state.runtime.lastError);
-    await setStoredState(state);
-    if (state.enabled && state.monitoring) {
-      await scheduleNextMonitorTick();
-    }
-  }));
-});
-
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html")) return false;
-  const knownMessage = Object.values(MESSAGE_TYPES).includes(message?.type);
-
-  if (!knownMessage) {
-    return false;
-  }
-
-  serialize(() => handleMessage(message))
-    .then((result) => {
-      sendResponse({ ok: true, ...result });
-    })
-    .catch((error) => {
-      sendResponse({ ok: false, error: error?.message || "Unexpected error." });
-    });
-
+  reply().then(result=>respond({ok:true,...result}),error=>respond({ok:false,error:error.message}));
   return true;
 });
-
-serialize(initializeState).catch(() => {
-  // Keep startup resilient if initialization fails; next user action retries through handlers.
+chrome.commands.onCommand.addListener((command,t)=>serialize(async()=>{
+  try{if(command==="calibrate")await calibrate(t||await activeTab());else if(command==="toggle-monitor")await toggle(t||await activeTab());else if(command==="toggle-override")await toggleOverride();}
+  catch(error){await chrome.action.setBadgeText({text:"ERR"});await chrome.action.setTitle({title:"Adbreak Mute: "+error.message});}
+}));
+chrome.tabs.onActivated.addListener(()=>{epoch++;});
+chrome.tabs.onUpdated.addListener((id,change)=>{
+  if(change.url!==undefined||change.status==="loading"){epoch++;serialize(async()=>{const r=await running();if(r?.tabId===id)await clearRun("Navigation ended monitoring.");});}
+  if(change.mutedInfo?.muted)serialize(async()=>{const r=await running();if(r?.tabId===id)await clearRun("User muted tab.");});
 });
+chrome.tabs.onRemoved.addListener(id=>{epoch++;serialize(async()=>{const r=await running();if(r?.tabId===id)await clearRun();const draft=(await chrome.storage.session.get(DRAFT))[DRAFT];if(draft?.editorId===id)await chrome.storage.session.remove(DRAFT);});});
+chrome.runtime.onStartup.addListener(()=>serialize(async()=>{await clearRun();await chrome.storage.session.remove(DRAFT);}));
+chrome.runtime.onInstalled.addListener(()=>serialize(async()=>{await clearRun();await chrome.storage.session.remove(DRAFT);await chrome.storage.local.remove("appState");}));

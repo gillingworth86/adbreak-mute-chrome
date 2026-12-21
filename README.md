@@ -1,31 +1,40 @@
 # Adbreak Mute (hardened Chrome extension)
 
-A Manifest V3 extension that locally detects IPL/team logo disappearance and mutes the selected streaming tab. Based on the upstream Apache-2.0 project.
+Detect a broadcaster logo on a locally playing Chrome video and reduce audio during ad breaks. This general-purpose fork replaces the original IPL-only fixed region. No casting, native companion app or Windows mixer access is required.
 
-## Install
+## Install on Windows 10/11
 
-Download or clone this fork, open `chrome://extensions`, enable Developer mode, click **Load unpacked**, and select this repository folder.
+Requires Chrome 116+ (current Chrome recommended). Download the source ZIP, extract, open `chrome://extensions`, enable Developer mode, select **Load unpacked**, and choose the folder. Remove or disable earlier copies to avoid competing audio controls.
 
-## Use
+## Fullscreen workflow
 
-1. Open an HTTP(S) streaming tab and click the toolbar extension.
-2. Capture the IPL logo; optionally capture the home-team logo.
-3. Click **Start monitoring**. Keep the selected tab active in its window.
-4. Stop monitoring from the popup or disable the extension toggle.
+1. Open the stream and enter fullscreen if desired. Wait until the broadcaster logo is visible.
+2. Press **Alt+Shift+C** (or click Calibrate logo in the toolbar popup). The reference screenshot is captured before the editor opens, so exiting fullscreen does not change the calibration image.
+3. Accept the detected video boundaries (green), or draw the video boundary manually if the player cannot be inspected. Drag a tight rectangle around the persistent logo (amber), name the calibration, and save.
+4. Return to the stream, enter fullscreen if desired, then press **Alt+Shift+M** to start monitoring. Use the same shortcut to stop.
+5. **Alt+Shift+U** toggles manual override (normal volume). In the popup, set ad volume (0–100% of normal), fade out/in in milliseconds, and optionally adjust detection threshold and hysteresis. Changes take effect after Save settings.
+
+Shortcuts can be customized through `chrome://extensions/shortcuts`. Chrome may reserve some combinations; if unavailable, use the toolbar or choose different keys.
+
+## How it works
+
+- Automatic geometry reads the selected page's visible video element and accounts for common letterboxing. Logo coordinates are relative to the detected video, so they can be remapped between windowed and fullscreen playback. Manual boundaries are a fallback for inaccessible/cross-origin players; use the same layout and aspect ratio, or recalibrate after changing layout. A layout mismatch or blank frame restores normal volume.
+- Chrome's tabCapture API captures only the selected tab's live audio/video. The extension routes that audio through an adjustable Web Audio gain to the local default audio output. It does not adjust the system mixer or other tabs. A Chrome capture indicator may appear. Stopping releases all media tracks and restores normal browser playback. Manual native tab muting stops the session.
+- The edge-template detector is sampled about every 700ms with configurable consecutive matches/nonmatches. It is heuristic, not a guarantee of ad detection. Tune the threshold if the broadcaster logo is translucent or the stream changes overlays.
+- The current release stores one named calibration; recalibrate to replace it.
 
 ## Security and privacy
 
-- Temporary `activeTab` access only; no blanket website permissions or persistent tab metadata permission.
-- Captures are gated on the selected active tab and website. Frames are discarded if a tab switch or navigation is detected during capture, and monitoring stops on navigation or browser restart. Chrome's screenshot API is window-scoped, so a narrow capture race cannot be eliminated entirely; unrelated frames are not intentionally processed.
-- No external or localhost telemetry. Screenshot decoding and matching run locally; CSP blocks network connections.
-- Only derived template data and limited debug/status information are stored locally. Full screenshots are not persistently stored.
-- User-muted tabs are not intentionally unmuted; extension mute ownership is checked.
-- DRM/protected streams may produce blank frames. Chrome may also throttle sampling.
+- No blanket host permissions, persistent page access, external networking, telemetry or runtime dependencies. The extension uses activeTab, scripting (read video dimensions in the selected tab), tabCapture, storage and offscreen processing.
+- Screenshot only for explicit calibration, temporarily in session storage. Full frames are not stored persistently. The screenshot is discarded on save/cancel/editor close; stale drafts expire on next access.
+- Monitoring uses a tab-specific stream, not window capture. The worker verifies tab identity and origin; navigation, closing the tab, manual native mute, or browser restart ends monitoring. If video geometry cannot be mapped safely, the audio returns to normal.
+- CSP blocks network connections. Only the logo template, relative coordinates and settings persist locally.
+- DRM/protected streams may return black frames or disallow capture. Compatibility with actual streaming services, fullscreen and local audio devices must be verified in Chrome. No Chromecast or remote casting support.
 
 ## Tests
 
-Run `node --test tests/security.test.cjs` with Node.js 20 or newer. The tests simulate Chrome APIs; live Chrome testing is still recommended.
+Run `node --test tests/security.test.cjs` using Node.js 20+; the tests cover geometry, detection, gain target decisions, and simulated extension permissions/session logic. The real Chrome capture/audio pipeline requires a browser smoke test.
 
 ## License
 
-Apache-2.0; see LICENSE. This fork modifies the original extension for security and privacy.
+Apache-2.0. The hardened 0.3.0 fork substantially modifies the upstream implementation while retaining its license.
