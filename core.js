@@ -190,29 +190,114 @@
       a.indices.length>=MIN_ANCHOR&&a.indices.length<=MAX_ANCHOR&&
       a.indices.every((n,i)=>Number.isInteger(n)&&n>=0&&n<WIDTH*HEIGHT&&(i===0||n>a.indices[i-1]));
   }
+  // Precompute exact hue acceptance intervals for each dominant channel
+  // and integer chroma. This is the same HSV test as colorHue, without
+  // per-pixel division, modulo or floating-point hue-distance operations.
+  function colorIntervals(hue){
+    const lo=new Int16Array(3*256),hi=new Int16Array(3*256),minChroma=new Uint16Array(256);
+    lo.fill(32767);hi.fill(-32768);minChroma.fill(256);
+    for(let max=70;max<256;max++){
+      for(let c=44;c<=max;c++)if(c/max>=.42){minChroma[max]=c;break;}
+    }
+    for(let channel=0;channel<3;channel++)for(let c=44;c<256;c++){
+      const k=channel*256+c;
+      for(let d=-c;d<=c;d++){
+        let h=(2*channel+d/c)/6;if(h<0)h++;
+        if(hueDistance(h,hue)<=.07){if(d<lo[k])lo[k]=d;if(d>hi[k])hi[k]=d;}
+      }
+    }
+    return {lo,hi,minChroma};
+  }
+  function popcount32(n){
+    n=n-((n>>>1)&0x55555555);
+    n=(n&0x33333333)+((n>>>2)&0x33333333);
+    return (((n+(n>>>4))&0x0f0f0f0f)*0x01010101)>>>24;
+  }
   function createColorMatcher(anchor){
     if(!validAnchor(anchor))return null;
-    const indices=Uint16Array.from(anchor.indices),mask=new Uint8Array(WIDTH*HEIGHT);
-    // Tiny translation tolerance allows normal resampling jitter, while
-    // comparing shape and penalizing matching colours outside the logo.
-    return image=>{
-      let count=0;
-      for(let i=0,j=0;i<mask.length;i++,j+=4){
-        const h=colorHue(image[j],image[j+1],image[j+2],true);
-        const hit=h>=0&&hueDistance(h,anchor.hue)<=.07?1:0;
-        mask[i]=hit;count+=hit;
+    const {lo,hi,minChroma}=colorIntervals(anchor.hue);
+    const anchorCount=anchor.indices.length,words=(WIDTH*HEIGHT)>>>5,mask=new Uint32Array(words);
+    const shifts=[];
+    // Compile the nine translated reference shapes into sparse bitsets.
+    // Matching becomes integer AND and popcount, not repeated coordinate
+    // arithmetic and thousands of per-pixel lookup operations.
+    for(const [dx,dy] of [[0,0],[-1,0],[1,0],[0,-1],[0,1],[-1,-1],[1,-1],[-1,1],[1,1]]){
+      const bits=new Uint32Array(words);
+      for(const i of anchor.indices){
+        const x=i%WIDTH+dx,y=Math.floor(i/WIDTH)+dy;
+        if(x>=0&&x<WIDTH&&y>=0&&y<HEIGHT){const n=y*WIDTH+x;bits[n>>>5]|=1<<(n&31);}
       }
-      if(!count||count>indices.length*2.5)return 0;
+      const pairs=[];
+      for(let w=0;w<bits.length;w++)if(bits[w])pairs.push(w,bits[w]);
+      shifts.push(Uint32Array.from(pairs));
+    }
+    const littleEndian=new Uint8Array(new Uint32Array([1]).buffer)[0]===1;
+    function classify(rgb){
+      const r=rgb&255,g=(rgb>>>8)&255,b=rgb>>>16;
+      let max,min,d,channel;
+      if(r>=g&&r>=b){max=r;min=g<b?g:b;d=g-b;channel=0;}
+      else if(g>=b){max=g;min=r<b?r:b;d=b-r;channel=256;}
+      else{max=b;min=r<g?r:g;d=r-g;channel=512;}
+      const c=max-min;
+      if(c<minChroma[max])return false;
+      const k=channel+c;
+      return d>=lo[k]&&d<=hi[k];
+    }
+    // Exact RGB memoization across frames. 64 KiB, bounded, and collisions
+    // trigger the exact classifier; no quantization or approximated results.
+    const cache=new Int32Array(16384);
+    function cached(rgb){
+      const slot=(rgb^(rgb>>>11)^(rgb>>>19))&16383,tag=rgb+1,entry=cache[slot];
+      if(entry===tag)return true;
+      if(entry===-tag)return false;
+      const hit=classify(rgb);cache[slot]=hit?tag:-tag;return hit;
+    }
+    const union=new Uint32Array(words);
+    for(const pairs of shifts)for(let p=0;p<pairs.length;p+=2)union[pairs[p]]|=pairs[p+1];
+    const inside=[],outside=[];
+    for(let i=0;i<WIDTH*HEIGHT;i++)(union[i>>>5]&(1<<(i&31))?inside:outside).push(i);
+    const candidates=Uint16Array.from(inside),remainder=Uint16Array.from(outside),runs=[];
+    for(let n=0;n<remainder.length;){const start=remainder[n];let end=start+1;n++;while(n<remainder.length&&remainder[n]===end){end++;n++;}runs.push(start,end);}
+    const outsideRuns=Uint16Array.from(runs);
+    return (image,minScore=0)=>{
+      const packed=littleEndian&&ArrayBuffer.isView(image)&&image.byteOffset%4===0?new Uint32Array(image.buffer,image.byteOffset,WIDTH*HEIGHT):null;
+      const rgbAt=i=>packed?packed[i]&0xffffff:image[i*4]|image[i*4+1]<<8|image[i*4+2]<<16;
+      // Only pixels inside the union of the nine translated reference masks
+      // can contribute to overlap. A failed upper bound is an exact rejection:
+      // even if all matching colours were at the best position, F1 is too low.
+      mask.fill(0);
+      let count=0,prior=-1,hit=false;
+      const required=minScore>0?Math.ceil(minScore*anchorCount/(2-minScore)-1e-9):0;
+      for(let n=0;n<candidates.length;n++){
+        if(count+candidates.length-n<required)return 0;
+        const i=candidates[n],rgb=rgbAt(i);
+        if(((rgb^(rgb>>>8))&0xffff)===0)continue; // exactly achromatic
+        if(rgb!==prior){hit=cached(rgb);prior=rgb;}
+        if(hit){mask[i>>>5]|=1<<(i&31);count++;}
+      }
+      if(!count||minScore>0&&2*Math.min(count,anchorCount)/(anchorCount+count)<minScore)return 0;
       let best=0;
-      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+      for(const pairs of shifts){
         let overlap=0;
-        for(const i of indices){
-          const x=i%WIDTH+dx,y=Math.floor(i/WIDTH)+dy;
-          if(x>=0&&x<WIDTH&&y>=0&&y<HEIGHT)overlap+=mask[y*WIDTH+x];
-        }
+        for(let p=0;p<pairs.length;p+=2)overlap+=popcount32(mask[pairs[p]]&pairs[p+1]);
         if(overlap>best)best=overlap;
+        if(best===Math.min(count,anchorCount))break;
       }
-      return 2*best/(indices.length+count);
+      if(!best||minScore>0&&2*best/(anchorCount+count)<minScore)return 0;
+      // Other coloured pixels can only reduce precision, so stop once the
+      // score is guaranteed to fail. Positive matches still get exact F1.
+      const allowed=Math.min(anchorCount*2.5,minScore>0?2*best/minScore-anchorCount+1e-9:Infinity);
+      // Scan contiguous runs directly. Exactly neutral pixels need no hue
+      // calculation or cache access.
+      for(let n=0;n<outsideRuns.length;n+=2){
+        for(let i=outsideRuns[n],end=outsideRuns[n+1];i<end;i++){
+          const rgb=rgbAt(i);
+          if(((rgb^(rgb>>>8))&0xffff)===0)continue;
+          if(rgb!==prior){hit=cached(rgb);prior=rgb;}
+          if(hit&&++count>allowed)return 0;
+        }
+      }
+      return count>anchorCount*2.5?0:2*best/(anchorCount+count);
     };
   }
   function template(image) {
@@ -255,8 +340,8 @@
       // Keep the fast path unchanged. Only attempt the colour-and-shape
       // fallback when the grayscale matcher would report an absent logo.
       if(colorMatch&&edge<threshold){
-        const color=colorMatch(image);match.colorScore=color;
-        if(color>=Math.max(.80,threshold)){match.usedColor=true;return Math.max(edge,color);}
+        const gate=Math.max(.80,threshold),color=colorMatch(image,gate);match.colorScore=color;
+        if(color>=gate){match.usedColor=true;return Math.max(edge,color);}
       }
       return edge;
     }
@@ -276,6 +361,6 @@
     return next;
   }
   function targetGain(decision,config,override){return !override&&decision.ad?config.adVolume/100:1;}
-  root.AdbreakCore={WIDTH,HEIGHT,DEFAULT_SETTINGS,settings,validRect,relativeRect,mapRect,containRect,resolveAutoBounds,frameBounds,template,score,createMatcher,hueName,validateProfile,newDecision,decide,targetGain};
+  root.AdbreakCore={WIDTH,HEIGHT,DEFAULT_SETTINGS,settings,validRect,relativeRect,mapRect,containRect,resolveAutoBounds,frameBounds,template,score,createMatcher,createColorMatcher,hueName,validateProfile,newDecision,decide,targetGain};
   if(typeof module!=="undefined")module.exports=root.AdbreakCore;
 })(globalThis);

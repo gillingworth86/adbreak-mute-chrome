@@ -272,3 +272,54 @@ test("old grayscale templates remain valid and normal match skips colour work",(
  const invalid={...ref,anchor:{hue:0,indices:[1,1,2]}};
  assert.equal(C.validateProfile({...profile,template:invalid}),false);
 });
+
+function legacyColourMatcher(anchor){
+  const mask=new Uint8Array(64*32);
+  return image=>{
+    let count=0;
+    for(let i=0,j=0;i<mask.length;i++,j+=4){
+      const r=image[j],g=image[j+1],b=image[j+2],max=Math.max(r,g,b),min=Math.min(r,g,b),chroma=max-min;
+      let hit=0;
+      if(max>=70&&chroma>=44&&chroma/max>=.42){
+        let hue=(max===r?(g-b)/chroma:max===g?2+(b-r)/chroma:4+(r-g)/chroma)/6;if(hue<0)hue++;
+        const d=Math.abs(hue-anchor.hue);hit=Math.min(d,1-d)<=.07?1:0;
+      }
+      mask[i]=hit;count+=hit;
+    }
+    if(!count||count>anchor.indices.length*2.5)return 0;
+    let best=0;
+    for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+      let overlap=0;
+      for(const i of anchor.indices){
+        const x=i%64+dx,y=Math.floor(i/64)+dy;
+        if(x>=0&&x<64&&y>=0&&y<32)overlap+=mask[y*64+x];
+      }
+      if(overlap>best)best=overlap;
+    }
+    return 2*best/(anchor.indices.length+count);
+  };
+}
+test("optimized colour scoring is exact for all hue sectors and translations",()=>{
+ let seed=1234;
+ const rand=()=>{seed=(1664525*seed+1013904223)>>>0;return seed>>>24;};
+ const indices=[];for(let y=3;y<25;y++)for(let x=8;x<54;x++)if((x+y)%4<2)indices.push(y*64+x);
+ for(let bin=0;bin<24;bin++){
+   const anchor={hue:(bin+.5)/24,indices},slow=legacyColourMatcher(anchor),fast=C.createColorMatcher(anchor);
+   for(let n=0;n<24;n++){
+     const data=new Uint8ClampedArray(64*32*4);for(let i=0;i<data.length;i+=4){data[i]=rand();data[i+1]=rand();data[i+2]=rand();data[i+3]=255;}
+     const expected=slow(data);
+     assert.equal(fast(data),expected,"exact score at hue "+bin);
+     for(const gate of [.8,.9,.95]){
+       const result=fast(data,gate);
+       assert.equal(result>=gate,expected>=gate,"threshold decision at hue "+bin);
+       if(result>=gate)assert.equal(result,expected);
+     }
+   }
+ }
+ const reference=C.template(broadcastFrame("reference")).anchor,slow=legacyColourMatcher(reference),fast=C.createColorMatcher(reference);
+ for(const scene of ["reference","cloud","red-field","wrong-mark","no-logo"])for(let shift=-1;shift<=1;shift++){
+   const data=broadcastFrame(scene,shift),score=slow(data);
+   assert.equal(fast(data),score);
+   assert.equal(fast(data,.8)>=.8,score>=.8);
+ }
+});
