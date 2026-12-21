@@ -42,4 +42,4 @@ Run `node --test tests/security.test.cjs` using Node.js 20+; the tests cover geo
 
 ## License
 
-Apache-2.0. The hardened 0.4.0 fork substantially modifies the upstream implementation while retaining its license.
+Apache-2.0. The hardened 0.4.1 fork substantially modifies the upstream implementation while retaining its license.
