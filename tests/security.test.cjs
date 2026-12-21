@@ -170,3 +170,59 @@ test("inaccessible player can infer symmetrical pillarbox bounds from pixels",()
  assert.ok(Math.abs(r.bounds.h-picture.h)<.02);
  assert.equal(C.resolveAutoBounds({bounds:null,aspect},aspect,layoutSample([rect(0,0,1,1)]),16/9),null);
 });
+
+function legacyScore(image,reference){
+ const gray=[],edges=[];let maxLuma=0;
+ for(let i=0;i<image.length;i+=4){const l=(.299*image[i]+.587*image[i+1]+.114*image[i+2])/255;gray.push(l);maxLuma=Math.max(maxLuma,l);}
+ if(maxLuma<.1)return null;
+ for(let y=0;y<C.HEIGHT;y++)for(let x=0;x<C.WIDTH;x++){const i=y*C.WIDTH+x;edges.push(x===0||x===C.WIDTH-1||y===0||y===C.HEIGHT-1?0:Math.hypot(gray[i+1]-gray[i-1],gray[i+C.WIDTH]-gray[i-C.WIDTH]));}
+ const max=Math.max(...edges);if(max<.025)return 0;let dot=0,a=0,b=0;
+ for(let i=0;i<edges.length;i++){const x=reference.edges[i]/255,y=edges[i]/max;dot+=x*y;a+=x*x;b+=y*y;}
+ return a&&b?Math.min(1,Math.max(0,dot/Math.sqrt(a*b))):0;
+}
+test("cached matcher is numerically equivalent to the old score",()=>{
+ let seed=1234;const random=()=>{seed=(1664525*seed+1013904223)>>>0;return seed>>>24;};
+ const match=C.createMatcher(profile.template);
+ for(let n=0;n<30;n++){
+  const data=new Uint8ClampedArray(C.WIDTH*C.HEIGHT*4);for(let i=0;i<data.length;i+=4){data[i]=random();data[i+1]=random();data[i+2]=random();data[i+3]=255;}
+  assert.ok(Math.abs(match(data)-legacyScore(data,profile.template))<1e-12);
+ }
+ assert.equal(match(image("blank")),null);
+ assert.equal(C.createMatcher({edges:[]})(image("logo")),null);
+});
+test("fast sample loop amortizes geometry work and ignores duplicate frames",async()=>{
+ let now=10000,frameNumber=1,geometryCalls=0,pixelReads=0,timers=[];
+ const tracks=[{stop(){},addEventListener(){}},{stop(){},addEventListener(){}}];
+ const stream={getTracks:()=>tracks,getAudioTracks:()=>[tracks[0]],getVideoTracks:()=>[tracks[1]]};
+ const gainParam={value:1,cancelAndHoldAtTime(){},setValueAtTime(){},linearRampToValueAtTime(){}};
+ class Audio{constructor(){this.state="suspended";this.currentTime=0;this.destination={};}createGain(){return {gain:gainParam,connect(){}};}createMediaStreamSource(){return {connect:g=>g};}async resume(){this.state="running";}async close(){this.state="closed";}}
+ const video={videoWidth:1920,videoHeight:1080,readyState:4,play:async()=>{},pause(){},getVideoPlaybackQuality:()=>({totalVideoFrames:frameNumber}),addEventListener(){}};
+ const document={getElementById:()=>video,createElement:()=>({getContext:()=>({drawImage(){},getImageData(x,y,w,h){
+   pixelReads++;const data=new Uint8ClampedArray(w*h*4);
+   if(w===C.WIDTH&&h===C.HEIGHT+18){data.set(image("different"));for(let y=C.HEIGHT;y<h;y++)for(let x=0;x<32;x++){const k=(y*w+x)*4,v=x%4?220:30;data[k]=data[k+1]=data[k+2]=v;data[k+3]=255;}}
+   else data.fill(150);
+   return {data};
+ }})})};
+ const chrome={runtime:{id:"test",getURL:p=>"chrome-extension://test/"+p,onMessage:event(),sendMessage:async()=>{geometryCalls++;return {ok:true,geometry:{bounds:base,aspect:16/9,fullscreen:false}};}}};
+ const ctx=vm.createContext({chrome,document,AudioContext:Audio,navigator:{mediaDevices:{getUserMedia:async()=>stream}},Date:{now:()=>now},setTimeout:(fn,delay)=>{timers.push(delay);return timers.length;},clearTimeout(){},console});
+ vm.runInContext(read("core.js"),ctx);vm.runInContext(read("offscreen.js"),ctx);
+ ctx.msg={token:"token",streamId:"stream",profile,settings:{adVolume:20,absentSamples:3}};
+ await vm.runInContext("start(msg)",ctx);
+ await vm.runInContext("refreshLayout(session)",ctx);
+ assert.equal(geometryCalls,1);
+ const initialReads=pixelReads;
+ vm.runInContext("tick(session)",ctx);
+ const absent=vm.runInContext("session.decision.absent",ctx);
+ now+=70;vm.runInContext("tick(session)",ctx);
+ assert.equal(vm.runInContext("session.decision.absent",ctx),absent);
+ assert.equal(pixelReads-initialReads,1);
+ for(let i=0;i<9;i++){frameNumber++;now+=70;vm.runInContext("tick(session)",ctx);}
+ assert.equal(geometryCalls,1);
+ assert.equal(pixelReads-initialReads,10);
+ assert.equal(vm.runInContext("session.target",ctx),.2);
+ assert.equal(timers.at(-1),70);
+ // Dimension change invalidates prior geometry and restores normal volume.
+ video.videoWidth=1280;now+=70;frameNumber++;vm.runInContext("tick(session)",ctx);
+ assert.equal(vm.runInContext("session.target",ctx),1);
+ await vm.runInContext("stop('token')",ctx);
+});

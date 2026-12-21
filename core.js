@@ -149,14 +149,38 @@
     return {edges:p.edges.map(e=>Math.round(255*e/scale)),bright:p.bright};
   }
   function validTemplate(t) {return t&&Array.isArray(t.edges)&&t.edges.length===WIDTH*HEIGHT&&t.edges.every(n=>Number.isInteger(n)&&n>=0&&n<=255)&&Number.isFinite(t.bright)&&t.bright>=0&&t.bright<=1;}
-  function score(image, reference) {
-    if(!validTemplate(reference))return null;
-    const p=pixels(image);if(p.max<.10)return null;
-    const max=Math.max(...p.edges);if(max<.025)return 0;
-    let dot=0,a=0,b=0;
-    for(let i=0;i<p.edges.length;i++){const x=reference.edges[i]/255,y=p.edges[i]/max;dot+=x*y;a+=x*x;b+=y*y;}
-    return a&&b?clamp(dot/Math.sqrt(a*b),0,1):0;
+  // Validate the reference once and use reusable, contiguous scratch space.
+  // Cosine similarity is invariant to scaling, so the old per-frame edge
+  // array and normalization pass are unnecessary.
+  function createMatcher(reference) {
+    if(!validTemplate(reference))return ()=>null;
+    const ref=Uint8Array.from(reference.edges),gray=new Float64Array(WIDTH*HEIGHT);
+    let referenceEnergy=0;
+    for(let i=0;i<ref.length;i++)referenceEnergy+=ref[i]*ref[i];
+    return function match(image) {
+      if(!image||image.length!==gray.length*4)throw Error("Invalid image samples.");
+      let maxLuma=0;
+      for(let i=0,j=0;i<gray.length;i++,j+=4){
+        const l=(.299*image[j]+.587*image[j+1]+.114*image[j+2])/255;
+        gray[i]=l;if(l>maxLuma)maxLuma=l;
+      }
+      if(maxLuma<.10)return null;
+      let dot=0,energy=0,maxSquared=0;
+      for(let y=1;y<HEIGHT-1;y++){
+        let i=y*WIDTH+1;
+        for(let x=1;x<WIDTH-1;x++,i++){
+          const dx=gray[i+1]-gray[i-1],dy=gray[i+WIDTH]-gray[i-WIDTH];
+          const squared=dx*dx+dy*dy;
+          if(squared>maxSquared)maxSquared=squared;
+          energy+=squared;
+          dot+=ref[i]*Math.sqrt(squared);
+        }
+      }
+      if(maxSquared<.025*.025)return 0;
+      return referenceEnergy&&energy?clamp(dot/Math.sqrt(referenceEnergy*energy),0,1):0;
+    };
   }
+  function score(image,reference){return createMatcher(reference)(image);}
   function validateProfile(p) {
     return p && typeof p.name==="string" && p.name.length>0 && p.name.length<=80 && ["auto","manual"].includes(p.mode) &&
       validRect(p.roi) && validRect(p.bounds) && Number.isFinite(p.aspect) && p.aspect>0 && typeof p.fullscreen==="boolean" && validTemplate(p.template);
@@ -170,6 +194,6 @@
     return next;
   }
   function targetGain(decision,config,override){return !override&&decision.ad?config.adVolume/100:1;}
-  root.AdbreakCore={WIDTH,HEIGHT,DEFAULT_SETTINGS,settings,validRect,relativeRect,mapRect,containRect,resolveAutoBounds,frameBounds,template,score,validateProfile,newDecision,decide,targetGain};
+  root.AdbreakCore={WIDTH,HEIGHT,DEFAULT_SETTINGS,settings,validRect,relativeRect,mapRect,containRect,resolveAutoBounds,frameBounds,template,score,createMatcher,validateProfile,newDecision,decide,targetGain};
   if(typeof module!=="undefined")module.exports=root.AdbreakCore;
 })(globalThis);
